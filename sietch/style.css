@@ -1,0 +1,57 @@
+/* Sietch stylesheet */
+.sietch-nav { padding: 4px 8px; }
+.sietch-commands { padding: 2px 8px 4px 8px; }
+.sietch-commands separator { margin: 6px 4px; }
+
+.sietch-address .crumb-frame {
+  border-radius: 8px;
+  background: alpha(currentColor, 0.07);
+  min-height: 34px;
+}
+.sietch-address .crumb { padding: 2px 8px; min-height: 28px; }
+.sietch-address entry { min-height: 34px; }
+
+.sietch-status {
+  padding: 3px 12px;
+  font-size: 0.85em;
+  border-top: 1px solid alpha(currentColor, 0.1);
+}
+.sietch-status label { opacity: 0.75; }
+
+.sietch-sidebar { background: alpha(currentColor, 0.03); }
+
+/* markdown header / footer panels */
+.md-panel { padding: 0 4px; }
+.md-panel .md-toggle { min-width: 24px; min-height: 24px; padding: 0; opacity: 0.55; }
+.md-panel .md-toggle:hover { opacity: 1; }
+.md-header { border-bottom: 1px solid alpha(currentColor, 0.12); background: alpha(@accent_bg_color, 0.04); }
+.md-footer { border-top: 1px solid alpha(currentColor, 0.12); background: alpha(@accent_bg_color, 0.04); }
+.markdown .md-heading { margin-top: 4px; }
+.markdown .md-code {
+  background: alpha(currentColor, 0.06);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.markdown .md-quote {
+  border-left: 3px solid alpha(@accent_color, 0.6);
+  padding-left: 10px;
+  opacity: 0.85;
+}
+.markdown .md-table { padding: 4px 2px; }
+
+/* file views */
+gridview.sietch-grid > child { padding: 8px 4px; border-radius: 8px; }
+gridview.sietch-list > child { padding: 3px 6px; border-radius: 6px; }
+columnview.data-table > listview > row > cell { padding-top: 3px; padding-bottom: 3px; }
+
+.preview-pane { background: alpha(currentColor, 0.02); border-left: 1px solid alpha(currentColor, 0.1); }
+
+/* slideshow */
+window.sietch-slideshow, window.sietch-slideshow > contents { background: black; }
+.sietch-slideshow .slideshow-bar {
+  padding: 10px 16px;
+  color: white;
+  background: linear-gradient(to bottom, alpha(black, 0.65), transparent);
+}
+.sietch-slideshow .slideshow-controls { padding: 6px 10px; border-radius: 999px; }
+.sietch-slideshow label.title-3 { color: alpha(white, 0.8); }

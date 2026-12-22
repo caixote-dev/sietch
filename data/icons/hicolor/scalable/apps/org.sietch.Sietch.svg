@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6c66b"/>
+      <stop offset="1" stop-color="#e08a3c"/>
+    </linearGradient>
+    <linearGradient id="dune" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#b8612a"/>
+      <stop offset="1" stop-color="#7a3a17"/>
+    </linearGradient>
+    <linearGradient id="folder" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3d6f9e"/>
+      <stop offset="1" stop-color="#244a6e"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="14" width="112" height="100" rx="18" fill="url(#sky)"/>
+  <circle cx="92" cy="40" r="12" fill="#fff3cf" opacity="0.9"/>
+  <path d="M8 78 C 34 60, 58 62, 78 74 S 110 82, 120 70 L120 96 C120 106 112 114 102 114 L26 114 C16 114 8 106 8 96 Z" fill="url(#dune)"/>
+  <path d="M30 70 h22 l6 7 h40 a6 6 0 0 1 6 6 v24 a6 6 0 0 1 -6 6 H30 a6 6 0 0 1 -6 -6 V76 a6 6 0 0 1 6 -6 z" fill="url(#folder)"/>
+  <path d="M46 113 v-14 a18 18 0 0 1 36 0 v14 z" fill="#14283d"/>
+  <rect x="24" y="86" width="80" height="3" fill="#ffffff" opacity="0.18"/>
+</svg>
