@@ -4,9 +4,10 @@ import os
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from . import archive, commands, dialogs, slideshow, util
+from . import archive, commands, dialogs, printlist, slideshow, util
 from .addressbar import AddressBar
-from .folderview import COLUMNS, VIEW_MODES, FolderView
+from .folderview import COLUMNS, VIEW_MODES, FolderView, _all_views, drop_action
+from .markdown import is_markdown_name
 from .sidebar import Sidebar
 
 SORT_CHOICES = [("name", "Name"), ("size", "Size"), ("type", "Type"), ("modified", "Date Modified"),
@@ -71,9 +72,14 @@ class SietchWindow(Adw.ApplicationWindow):
         self.tab_bar.set_extra_drag_preload(True)
         self.tab_bar.setup_extra_drop_target(Gdk.DragAction.COPY | Gdk.DragAction.MOVE, [Gdk.FileList])
         self.tab_bar.connect("extra-drag-drop", self._on_tab_drop)
+        self.tab_bar.connect("extra-drag-value", lambda *_: drop_action())  # cursor for tab drops
         header.set_title_widget(self.tab_bar)
-        new_tab_btn = Gtk.Button(icon_name="tab-new-symbolic", tooltip_text="New Tab (Ctrl+T)",
-                                 action_name="win.new-tab")
+        new_menu = Gio.Menu()
+        new_menu.append("New Tab", "win.new-tab")
+        new_menu.append("New Window", "win.new-window")
+        new_tab_btn = Adw.SplitButton(icon_name="tab-new-symbolic", tooltip_text="New Tab (Ctrl+T)",
+                                      action_name="win.new-tab", menu_model=new_menu,
+                                      dropdown_tooltip="New tab or window")
         header.pack_start(new_tab_btn)
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=self._main_menu(),
                                   tooltip_text="Main Menu", primary=True)
@@ -141,6 +147,10 @@ class SietchWindow(Adw.ApplicationWindow):
         view_btn.set_child(Adw.ButtonContent(icon_name="view-grid-symbolic", label="View"))
         view_btn.add_css_class("flat")
         cmd.append(view_btn)
+        print_btn = Gtk.Button(icon_name="document-print-symbolic", action_name="win.print",
+                               tooltip_text="Print the file list, or save it as PDF (Ctrl+P)")
+        print_btn.add_css_class("flat")
+        cmd.append(print_btn)
         self.slideshow_btn = Gtk.Button(action_name="win.slideshow", tooltip_text="Slideshow of the images here (F11)",
                                         visible=False)
         self.slideshow_btn.set_child(Adw.ButtonContent(icon_name="media-playback-start-symbolic", label="Slideshow"))
@@ -208,6 +218,9 @@ class SietchWindow(Adw.ApplicationWindow):
         s2.append("Show Hidden Files", "win.show-hidden")
         s2.append("Show Preview Pane", "win.show-preview")
         m.append_section(None, s2)
+        sp = Gio.Menu()
+        sp.append("Print File List…", "win.print")
+        m.append_section(None, sp)
         s3 = Gio.Menu()
         s3.append("Preferences", "win.preferences")
         s3.append("Keyboard Shortcuts", "win.shortcuts")
@@ -302,6 +315,8 @@ class SietchWindow(Adw.ApplicationWindow):
         if all_dirs:
             s.append("Open in New Tab", "win.open-tab")
             s.append("Open in New Window", "win.open-window")
+        if single and not util.is_dir(infos[0]) and is_markdown_name(infos[0].get_name()):
+            s.append("Open in Document Panel", "win.open-doc")
         if single and not util.is_dir(infos[0]):
             ow = self._open_with_menu(infos[0])
             if ow is not None:
@@ -331,6 +346,10 @@ class SietchWindow(Adw.ApplicationWindow):
             e.append("Paste Into Folder", "win.paste-into")
         e.append("Copy Path", "win.copy-path")
         m.append_section(None, e)
+        ct = Gio.Menu()
+        ct.append_submenu("Copy To", self._destinations_menu("win.copy-to", view))
+        ct.append_submenu("Move To", self._destinations_menu("win.move-to", view))
+        m.append_section(None, ct)
 
         f = Gio.Menu()
         if single:
@@ -399,6 +418,7 @@ class SietchWindow(Adw.ApplicationWindow):
                 x.append("Unpin Folder from Quick Access", "win.unpin-current")
             else:
                 x.append("Pin Folder to Quick Access", "win.pin-current")
+        x.append("Print File List…", "win.print")
         x.append("Properties", "win.properties-current")
         m.append_section(None, x)
         return m
@@ -450,6 +470,79 @@ class SietchWindow(Adw.ApplicationWindow):
         folder = v.location.get_path() if v.location else None
         commands.run(cmds[idx], infos, folder, self)
 
+    def _destinations_menu(self, action, view):
+        """Copy To / Move To submenu: Choose Folder…, then recent destinations,
+        folders open in other tabs, Home and the pinned folders."""
+        m = Gio.Menu()
+        choose = Gio.MenuItem.new("Choose Folder…", None)
+        choose.set_action_and_target_value(action, GLib.Variant("s", ""))
+        m.append_item(choose)
+        here = view.location.get_uri() if view.location else None
+        sections = [
+            ("Recent", list(self.cfg.get("recent_destinations") or [])),
+            ("Open Tabs", [v.location.get_uri() for v in _all_views() if v.location is not None]),
+            ("Quick Access", [Gio.File.new_for_path(GLib.get_home_dir()).get_uri()] + list(self.cfg.get("pinned"))),
+        ]
+        home = GLib.get_home_dir()
+
+        def short(path):
+            return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+        seen = {here}
+        for title, uris in sections:
+            sec = Gio.Menu()
+            for uri in uris:
+                if uri in seen or not uri.startswith(("file:", "smb:", "sftp:", "ftp:", "dav", "nfs:")):
+                    continue
+                seen.add(uri)
+                f = Gio.File.new_for_uri(uri)
+                label = f.get_basename() if f.get_path() != home else "Home"
+                parent = f.get_parent()
+                if parent is not None and f.get_path() != home:
+                    label += f"  ({short(util.display_path(parent))})"
+                item = Gio.MenuItem.new(label, None)
+                item.set_action_and_target_value(action, GLib.Variant("s", uri))
+                sec.append_item(item)
+                if sec.get_n_items() >= 8:
+                    break
+            if sec.get_n_items():
+                m.append_section(title, sec)
+        return m
+
+    def _copy_to(self, uri, move):
+        files = self._sel_files()
+        if not files:
+            return
+        if uri:
+            self._transfer(files, Gio.File.new_for_uri(uri), move)
+            return
+        v = self.current()
+        fd = Gtk.FileDialog(title=("Move" if move else "Copy") + f" {len(files)} item{'s' if len(files) != 1 else ''} to…",
+                            accept_label="Move Here" if move else "Copy Here", modal=True)
+        if v and v.location:
+            fd.set_initial_folder(v.location)
+
+        def done(d, res):
+            try:
+                dest = d.select_folder_finish(res)
+            except GLib.Error:
+                return  # cancelled
+            if dest is not None:
+                self._transfer(files, dest, move)
+        fd.select_folder(self, None, done)
+
+    def _transfer(self, files, dest, move):
+        for f in files:
+            if dest.equal(f) or dest.has_prefix(f):
+                util.show_error(self, "Cannot copy a folder into itself" if not move else "Cannot move a folder into itself",
+                                f"“{f.get_basename()}” contains the destination folder.")
+                return
+        if move and all(f.get_parent() is not None and f.get_parent().equal(dest) for f in files):
+            return  # already there
+        recent = [u for u in (self.cfg.get("recent_destinations") or []) if u != dest.get_uri()]
+        self.cfg.set("recent_destinations", [dest.get_uri()] + recent[:4])
+        self.fileops.copy(files, dest, self, move=move)
+
     def _open_with_menu(self, info):
         ct = info.get_content_type()
         if not ct:
@@ -485,6 +578,7 @@ class SietchWindow(Adw.ApplicationWindow):
             "open": lambda: self._cv("open_selected", "here"),
             "open-tab": lambda: self._cv("open_selected", "tab"),
             "open-window": lambda: self._cv("open_selected", "window"),
+            "open-doc": lambda: self._sel_files() and self._cv("open_doc", self._sel_files()[0]),
             "cut": lambda: self._clip(True),
             "copy": lambda: self._clip(False),
             "paste": self._paste,
@@ -515,6 +609,7 @@ class SietchWindow(Adw.ApplicationWindow):
             "shortcuts": self._shortcuts_dialog,
             "context-menu": lambda: self._cv("popup_context_menu"),
             "slideshow": self._slideshow,
+            "print": lambda: printlist.print_folder(self, self.current()),
             "tab-duplicate": self._tab_duplicate,
             "tab-detach": self._tab_detach,
             "tab-close": self._tab_close_menu,
@@ -530,7 +625,8 @@ class SietchWindow(Adw.ApplicationWindow):
             a = Gio.SimpleAction.new(name, GLib.VariantType.new("i"))
             a.connect("activate", lambda act, param, cb=cb: cb(param.get_int32()))
             self.add_action(a)
-        for name, cb in (("open-with", self._open_with), ("new-from-template", self._new_from_template)):
+        for name, cb in (("open-with", self._open_with), ("new-from-template", self._new_from_template),
+                         ("copy-to", lambda u: self._copy_to(u, False)), ("move-to", lambda u: self._copy_to(u, True))):
             a = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
             a.connect("activate", lambda act, param, cb=cb: cb(param.get_string()))
             self.add_action(a)
@@ -805,7 +901,8 @@ class SietchWindow(Adw.ApplicationWindow):
                        ("Shift+Delete", "Delete permanently"), ("Ctrl+Z", "Undo"), ("Ctrl+A", "Select all"),
                        ("Ctrl+Shift+C", "Copy path"), ("Alt+Enter", "Properties"), ("Ctrl+Alt+T", "Open terminal here")]),
             ("View", [("Ctrl+1 … 4", "Details / List / Icons / Large icons"), ("Ctrl+H", "Show hidden files"),
-                      ("Alt+P", "Preview pane"), ("F11", "Slideshow of the images here"), ("F4", "Quick Access menu (menu mode)"), ("Ctrl+,", "Preferences")]),
+                      ("Alt+P", "Preview pane"), ("F11", "Slideshow of the images here"), ("F4", "Quick Access menu (menu mode)"),
+                      ("Ctrl+P", "Print the file list / save as PDF"), ("Ctrl+,", "Preferences")]),
         ]
         dlg = Adw.Dialog(title="Keyboard Shortcuts", content_width=520, content_height=620)
         tv = Adw.ToolbarView()
@@ -924,7 +1021,7 @@ class SietchWindow(Adw.ApplicationWindow):
         view = page.get_child()
         if files and view.location is not None:
             from .folderview import perform_drop
-            perform_drop(self, None, files, view.location)
+            perform_drop(self, None, files, view.location, drop_action())
             return True
         return False
 

@@ -36,6 +36,7 @@ ACCELS = {
     "win.new-file": ["<Control><Alt>n"],
     "win.terminal": ["<Control><Alt>t"],
     "win.preferences": ["<Control>comma"],
+    "win.print": ["<Control>p"],
     "win.open-places": ["F4"],
     "win.slideshow": ["F11"],
     "app.quit": ["<Control>q"],

@@ -592,6 +592,11 @@ def show_preferences(window):
     mpage.add(fg)
     fg.add(_switch("Show footer", "show_footer"))
     fg.add(_names_row("Footer file names", "footer_names"))
+    lg = Adw.PreferencesGroup(title="Links")
+    mpage.add(lg)
+    lg.add(_switch("Open markdown links in a side panel", "md_links_in_panel",
+                   subtitle="Links to .md files in the header, footer or preview open in a document "
+                            "panel inside Sietch instead of the default app"))
     cg2 = Adw.PreferencesGroup(title="Background",
                                description="Default uses a faint tint of the accent color. "
                                            "None makes the panel transparent.")

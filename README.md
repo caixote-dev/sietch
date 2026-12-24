@@ -40,7 +40,7 @@ Download `sietch_*_all.deb` from the [latest release](https://github.com/caixote
 then install it (apt pulls in the GTK libraries it needs):
 
 ```sh
-sudo apt install ./sietch_1.0.0_all.deb
+sudo apt install ./sietch_1.0.1_all.deb
 ```
 
 Requires Debian 13 or Ubuntu 24.10 or newer (GTK 4.12 and libadwaita 1.6). Everything it
@@ -50,7 +50,7 @@ To build the package yourself from a checkout:
 
 ```sh
 packaging/build-deb.sh
-sudo apt install ./dist/sietch_1.0.0_all.deb
+sudo apt install ./dist/sietch_1.0.1_all.deb
 ```
 
 ### Without root
@@ -76,8 +76,8 @@ xdg-mime default org.sietch.Sietch.desktop inode/directory
 
 | Area | What you get |
 |---|---|
-| Tabs | Ctrl+T, Ctrl+W, Ctrl+Shift+T to reopen; drag a tab out to make a new window; middle-click a folder to open it in a tab; drop files on a tab to move them there |
-| Windows | Ctrl+N, or "Open in New Window" from any context menu |
+| Tabs | Ctrl+T, Ctrl+W, Ctrl+Shift+T to reopen; drag a tab out to make a new window; middle-click a folder to open it in a tab; drop files on a tab to copy them there (Shift moves) |
+| Windows | Ctrl+N, the arrow next to the new-tab button, or "Open in New Window" from any context menu |
 | Sidebar | Quick Access (Home, Desktop, Documents…, your pinned folders, Recent, Trash), This Computer with USB drives and partitions (mount/eject), Network. Can be shown as a menu button in the toolbar instead (F4), leaving the sidebar to the folder tree |
 | Folder tree | Lazy-loading tree of Home and File System; drop files onto a folder to move them there |
 | Network | Browse Network, **Connect to Server…** for `smb://`, `sftp://`, `ftp://`, `davs://` and `nfs://` (saved to the sidebar); credentials are asked through the standard GNOME dialog |
@@ -86,14 +86,16 @@ xdg-mime default org.sietch.Sietch.desktop inode/directory
 | Sorting | Any column, ascending or descending, folders first (optional), natural number order |
 | Slideshow | When a folder (local or on a network share) has images, a **Slideshow** button (F11) and menu entry appear. It shows all images in the current sort order from the selected one, or only the selected images if you picked two or more. Full screen, with play/pause, 2–30 s timing, loop, and keyboard, mouse-wheel and click navigation; the controls hide themselves |
 | Preview pane | Alt+P: images, PDF pages, text and code, rendered markdown, folder item counts |
-| Header/footer | `readme.md` above and `footer.md` below the listing. Matching ignores case, and hidden `.readme.md` counts. Only the content is shown, never the file name. A small chevron collapses the panel and long files scroll inside it. File names and background color (default tint, none/transparent, or any color with opacity) are configurable |
+| Document panel | Links to `.md` files in a header, footer or preview open in a side panel inside Sietch, with back/forward and `#section` anchors, so help and folder docs can be read beside the files. Also on the right-click menu of any markdown file (Open in Document Panel). Can be turned off in Preferences ▸ Header & Footer |
+| Header/footer | `readme.md` above and `footer.md` below the listing. Matching ignores case, and hidden `.readme.md` counts. Only the content is shown, never the file name. A small chevron collapses the panel and long files scroll inside it. GitHub-style callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) are drawn as colored boxes. File names and background color (default tint, none/transparent, or any color with opacity) are configurable |
 | New | **New** button and right-click menu: New Folder (Ctrl+Shift+N), New File (Ctrl+Alt+N) with a **Based on** template picker. The templates folder is configurable (default `~/Templates`, subfolders included) |
 | Custom commands | Add your own right-click commands in Preferences ▸ Commands. Placeholders: `%f` each path (runs per item), `%F` all paths, `%n`/`%N` names, `%d` current folder. Commands can be limited to files, folders, a selection size or extensions. They run silently, show their output, or open in a terminal. No shell is involved, so names with spaces are safe |
 | Hidden files | Ctrl+H, or the eye button |
 | Search | Type anywhere or press Ctrl+F to filter the folder instantly (`*.pdf` wildcards work). Toggle the button next to the box to search all subfolders |
-| File operations | Cut, copy and paste (works with Nautilus and other file managers), drag and drop (Ctrl copies, Shift moves), rename (F2), Trash, Shift+Delete, progress with cancel, and conflict prompts (Replace, Skip, Keep Both, apply to all) |
+| File operations | Cut, copy and paste (works with Nautilus and other file managers), **Copy To** and **Move To** on the right-click menu (pick a folder, or one of your recent destinations, open tabs or Quick Access folders), drag and drop (copies; hold Shift to move), rename (F2), Trash, Shift+Delete, progress in the status bar (files done, %, cancel; click for details), and conflict prompts (Replace, Skip, Keep Both, apply to all) |
 | Undo | Ctrl+Z undoes rename, move, copy, trash and create |
 | Archives | Extract Here for zip and tar.* using only Python itself; 7z, rar and iso work if `p7zip-full`, `bsdtar` or `unar` is installed. Compress to zip, tar.gz, tar.xz, tar.bz2 or 7z |
+| Print | Ctrl+P, the print button or the menus print the file list with the Details view's columns, sort order and filter, or save it as PDF (Print to File). The print dialog's **File List** tab can include all subfolders as an indented tree |
 | Properties | Alt+Enter: size (folders are counted recursively), dates, owner, and permissions as checkboxes plus their octal value (e.g. 4+2+0 = 6 → 644), editable either way, with the matching `chmod` command |
 | Terminal | Ctrl+Alt+T or the right-click menu (uses `x-terminal-emulator` on Debian; configurable) |
 | Session | Tabs are restored on start (optional) |

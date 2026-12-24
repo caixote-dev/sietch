@@ -8,7 +8,8 @@ import threading
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from . import thumbnails, util
-from .markdown import MarkdownView
+from .docpanel import DocPanel
+from .markdown import MarkdownView, is_markdown_name
 from .preview import PreviewPane
 
 ATTRS = ",".join([
@@ -32,6 +33,13 @@ VIEW_MODES = [("details", "Details"), ("list", "List"), ("icons", "Icons"), ("la
 ICON_SIZES = {"icons": 64, "large": 128}
 
 SEARCH_LIMIT = 5000
+
+# GTK 4.18's Gtk.DirectoryList stops applying monitor events for good when an item is
+# created and renamed before its info query finishes (e.g. a folder made and then renamed
+# by Compress or Extract). A watchdog compares the list with the disk for the names that
+# changed and swaps in a fresh list when they disagree twice in a row.
+WATCH_DELAY_MS = 1500
+WATCH_MAX_NAMES = 200
 
 
 def _order(a, b):
@@ -86,15 +94,17 @@ class FolderView(Gtk.Box):
         self._mount_tried = False
         self._md_check_id = 0
         self._status_id = 0
+        self._watch = None          # our own Gio.FileMonitor for the stall watchdog
+        self._watch_names = set()
+        self._watch_all = False     # too many names changed: compare the whole folder
+        self._watch_id = 0
+        self._watch_suspect = None  # names that disagreed at the previous check
+        self.dirlist_replacements = 0
         self._md_state = {"header": None, "footer": None}
         self.image_count = 0
 
         # ------------------------------------------------ models
-        self.dirlist = Gtk.DirectoryList.new(ATTRS, None)
-        self.dirlist.set_monitored(True)
-        self.dirlist.connect("notify::loading", self._on_loading)
-        self.dirlist.connect("notify::error", self._on_error)
-        self.dirlist.connect("items-changed", self._on_dir_items_changed)
+        self.dirlist = self._new_dirlist()
         self.search_store = Gio.ListStore.new(Gio.FileInfo)
 
         self.filter = Gtk.CustomFilter.new(self._filter_func)
@@ -175,13 +185,19 @@ class FolderView(Gtk.Box):
         self.status_left = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.status_right = Gtk.Label(xalign=1)
         status.append(self.status_left)
+        status.append(self._build_job_progress())
         status.append(self.status_right)
         main.append(status)
 
+        # side area: the preview pane, or the document panel while a document is open
         self.preview = PreviewPane(on_link=self._on_md_link)
-        self.preview.set_size_request(220, -1)
-        self.paned.set_end_child(self.preview)
-        self.preview.set_visible(self.cfg.get("show_preview"))
+        self.doc_panel = DocPanel(on_link=self._on_doc_link, on_close=self.close_doc)
+        self.side = Gtk.Stack(transition_type=Gtk.StackTransitionType.NONE, hhomogeneous=False)
+        self.side.add_named(self.preview, "preview")
+        self.side.add_named(self.doc_panel, "doc")
+        self.side.set_size_request(220, -1)
+        self.paned.set_end_child(self.side)
+        self.side.set_visible(self.cfg.get("show_preview"))
         GLib.idle_add(self._restore_paned)
         self.paned.connect("notify::position", self._on_paned_moved)
 
@@ -476,6 +492,7 @@ class FolderView(Gtk.Box):
         self.columns["location"].set_title("Original Location" if gfile.get_uri().startswith("trash:") else "Location")
         self.filter_model.set_model(self.dirlist)
         self.dirlist.set_file(gfile)
+        self._start_watch(gfile)
         self.filter.changed(Gtk.FilterChange.DIFFERENT)
         self.preview.clear()
         self._apply_view_mode()
@@ -485,10 +502,115 @@ class FolderView(Gtk.Box):
     def reload(self):
         if self.location is None:
             return
-        f = self.location
-        self.dirlist.set_file(None)
-        self.dirlist.set_file(f)
+        # a fresh list, so Refresh also recovers from the GTK stall described above
+        self._replace_dirlist()
         self._md_state = {"header": None, "footer": None}
+
+    # -- directory list and stall watchdog
+    def _new_dirlist(self):
+        dl = Gtk.DirectoryList.new(ATTRS, None)
+        dl.set_monitored(True)
+        dl._handlers = [dl.connect("notify::loading", self._on_loading),
+                        dl.connect("notify::error", self._on_error),
+                        dl.connect("items-changed", self._on_dir_items_changed)]
+        return dl
+
+    def _replace_dirlist(self):
+        """Swap in a new Gtk.DirectoryList for the current folder, keeping the selection."""
+        old = self.dirlist
+        for h in old._handlers:
+            old.disconnect(h)
+        keep = {i.get_name() for i in self.selected_infos()}
+        self.dirlist = self._new_dirlist()
+        self.dirlist.set_file(self.location)
+        if self.filter_model.get_model() is old:  # not while showing recursive search results
+            self.filter_model.set_model(self.dirlist)
+        old.set_monitored(False)
+        old.set_file(None)
+        self.dirlist_replacements += 1
+        if keep:
+            def reselect(dl, pspec):
+                if dl.is_loading():
+                    return
+                dl.disconnect(hid)
+                for i in range(self.sort_model.get_n_items()):
+                    if self.sort_model.get_item(i).get_name() in keep:
+                        self.selection.select_item(i, False)
+            hid = self.dirlist.connect("notify::loading", reselect)
+
+    def _start_watch(self, gfile):
+        self._stop_watch()
+        if not gfile.is_native() or gfile.get_path() is None:
+            return  # remote folders: checking the disk would block; trash/recent are virtual
+        try:
+            self._watch = gfile.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        except GLib.Error:
+            return
+        self._watch.connect("changed", self._on_watch_event)
+
+    def _stop_watch(self):
+        if self._watch is not None:
+            self._watch.cancel()
+            self._watch = None
+        if self._watch_id:
+            GLib.source_remove(self._watch_id)
+            self._watch_id = 0
+        self._watch_names.clear()
+        self._watch_all = False
+        self._watch_suspect = None
+
+    def _on_watch_event(self, monitor, f, other, event):
+        E = Gio.FileMonitorEvent
+        if event not in (E.CREATED, E.DELETED, E.RENAMED, E.MOVED_IN, E.MOVED_OUT):
+            return
+        for g in (f, other):
+            if g is None or self._watch_all:
+                continue
+            parent = g.get_parent()
+            if parent is not None and self.location is not None and parent.equal(self.location):
+                self._watch_names.add(g.get_basename())
+                if len(self._watch_names) > WATCH_MAX_NAMES:
+                    self._watch_all = True
+                    self._watch_names.clear()
+        self._schedule_watch_check()
+
+    def _schedule_watch_check(self):
+        if self._watch_id:
+            GLib.source_remove(self._watch_id)
+        self._watch_id = GLib.timeout_add(WATCH_DELAY_MS, self._watch_check)
+
+    def _watch_check(self):
+        self._watch_id = 0
+        if self.location is None or self.dirlist.is_loading():
+            if self.location is not None:
+                self._schedule_watch_check()
+            return False
+        listed = {self.dirlist.get_item(i).get_name() for i in range(self.dirlist.get_n_items())}
+        path = self.location.get_path()
+        if self._watch_all:
+            try:
+                on_disk = set(os.listdir(path))
+            except OSError:
+                on_disk = listed
+            wrong = listed ^ on_disk
+        else:
+            wrong = {n for n in self._watch_names if (n in listed) != os.path.lexists(os.path.join(path, n))}
+        self._watch_names.clear()
+        self._watch_all = False
+        if not wrong:
+            self._watch_suspect = None
+        elif self._watch_suspect is None:
+            # GTK may just be slow (a big burst of changes): look again before acting
+            self._watch_suspect = wrong
+            if len(wrong) > WATCH_MAX_NAMES:
+                self._watch_all = True
+            else:
+                self._watch_names |= wrong
+            self._schedule_watch_check()
+        else:
+            self._watch_suspect = None
+            self._replace_dirlist()
+        return False
 
     def can_go_back(self):
         return bool(self.back_stack)
@@ -718,7 +840,7 @@ class FolderView(Gtk.Box):
 
     def _on_selection_changed(self, *args):
         infos = self.selected_infos()
-        if self.preview.get_visible():
+        if self.side.get_visible() and self.side.get_visible_child_name() == "preview":
             if len(infos) == 1:
                 self.preview.show_file(util.info_file(infos[0]), infos[0])
             else:
@@ -775,6 +897,52 @@ class FolderView(Gtk.Box):
                 self.status_right.set_text(text)
 
         loc.query_filesystem_info_async("filesystem::free,filesystem::size", GLib.PRIORITY_LOW, None, done)
+
+    # ================================================================ file-operation progress
+    def _build_job_progress(self):
+        """Status-bar progress for running copies/moves/etc.: what, files done, %, bar, cancel.
+        Clicking the text opens the per-operation details in the toolbar."""
+        box = Gtk.Box(spacing=8, visible=False)
+        box.add_css_class("sietch-job-progress")
+        details = Gtk.Button(has_frame=False, tooltip_text="Show file operations")
+        details.add_css_class("flat")
+        self.job_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=48)
+        details.set_child(self.job_label)
+        details.connect("clicked", lambda *_: self._show_jobs_popover())
+        box.append(details)
+        self.job_bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=160)
+        box.append(self.job_bar)
+        self.job_cancel = Gtk.Button(icon_name="process-stop-symbolic", valign=Gtk.Align.CENTER)
+        self.job_cancel.add_css_class("flat")
+        self.job_cancel.add_css_class("circular")
+        self.job_cancel.connect("clicked", lambda *_: util.app().fileops.cancel_all())
+        box.append(self.job_cancel)
+        self.job_box = box
+        ops = util.app().fileops
+        self._ops_handler = ops.connect("progress-changed", self._on_job_progress)
+        GLib.idle_add(lambda: self._on_job_progress(ops) and False)
+        return box
+
+    def _on_job_progress(self, ops):
+        summary = ops.summary()
+        if summary is None:
+            self.job_box.set_visible(False)
+            return
+        text, fraction, n = summary
+        self.job_label.set_text(text)
+        self.job_label.get_parent().set_tooltip_text(text + "\nClick for details")
+        if fraction < 0:
+            self.job_bar.pulse()
+        else:
+            self.job_bar.set_fraction(fraction)
+        self.job_cancel.set_tooltip_text("Cancel" if n == 1 else f"Cancel all {n} operations")
+        self.job_box.set_visible(True)
+
+    def _show_jobs_popover(self):
+        win = self.get_root()
+        btn = getattr(win, "jobs_btn", None)
+        if btn is not None and btn.get_visible():
+            btn.popup()
 
     # ================================================================ markdown header/footer
     def _make_md_panel(self, which):
@@ -883,6 +1051,19 @@ class FolderView(Gtk.Box):
         gfile.load_contents_async(None, done)
 
     def _on_md_link(self, target):
+        """Links clicked in the header, footer or preview."""
+        if (isinstance(target, Gio.File) and self.cfg.get("md_links_in_panel")
+                and is_markdown_name(target.get_basename())):
+            try:
+                ftype = target.query_file_type(Gio.FileQueryInfoFlags.NONE, None)
+            except GLib.Error:
+                ftype = Gio.FileType.UNKNOWN
+            if ftype == Gio.FileType.REGULAR:
+                self.open_doc(target, MarkdownView.last_fragment)
+                return
+        self._on_doc_link(target)
+
+    def _on_doc_link(self, target):
         win = self.get_root()
         if isinstance(target, str):
             util.open_uri(target, win)
@@ -898,9 +1079,34 @@ class FolderView(Gtk.Box):
         else:
             util.launch_default(target, win)
 
+    # ================================================================ document panel
+    def doc_open(self):
+        return self.side.get_visible() and self.side.get_visible_child_name() == "doc"
+
+    def open_doc(self, gfile, fragment=None):
+        """Show a markdown file in the side document panel."""
+        was_open = self.doc_open()
+        self.doc_panel.open(gfile, fragment)
+        self.side.set_visible_child_name("doc")
+        if not was_open:
+            self.side.set_visible(True)
+            GLib.idle_add(self._restore_paned)
+
+    def close_doc(self):
+        self.side.set_visible_child_name("preview")
+        self.set_preview_visible(self.cfg.get("show_preview"))
+
+    def _side_width_key(self):
+        return "doc_width" if self.side.get_visible_child_name() == "doc" else "preview_width"
+
     # ================================================================ preview
     def set_preview_visible(self, visible):
-        self.preview.set_visible(visible)
+        if self.side.get_visible_child_name() == "doc":
+            if visible:  # Alt+P while reading a document switches back to the preview
+                self.side.set_visible_child_name("preview")
+            else:
+                return
+        self.side.set_visible(visible)
         if visible:
             GLib.idle_add(self._restore_paned)
             self._on_selection_changed()
@@ -910,7 +1116,7 @@ class FolderView(Gtk.Box):
         if width <= 0:
             return True  # not allocated yet, try again
         self._paned_ready = False
-        self.paned.set_position(max(320, width - (self.cfg.get("preview_width") or 340)))
+        self.paned.set_position(max(320, width - (self.cfg.get(self._side_width_key()) or 340)))
         GLib.idle_add(self._paned_ready_now)
         return False
 
@@ -919,10 +1125,10 @@ class FolderView(Gtk.Box):
         return False
 
     def _on_paned_moved(self, paned, pspec):
-        if getattr(self, "_paned_ready", False) and self.preview.get_visible():
+        if getattr(self, "_paned_ready", False) and self.side.get_visible():
             w = paned.get_width() - paned.get_position()
             if 180 < w < paned.get_width() - 200:
-                self.cfg.set("preview_width", w, notify=False)
+                self.cfg.set(self._side_width_key(), w, notify=False)
 
     # ================================================================ activation / opening
     def _on_activate(self, view, pos):
@@ -980,8 +1186,7 @@ class FolderView(Gtk.Box):
         click.connect("pressed", self._on_view_pressed, view)
         view.add_controller(click)
 
-        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
-        drop.connect("motion", self._on_drop_motion)
+        drop = make_drop_target()
         drop.connect("drop", self._on_drop, view)
         scrolled.add_controller(drop)
 
@@ -1073,13 +1278,6 @@ class FolderView(Gtk.Box):
         paintable = theme.lookup_by_gicon(info.get_icon(), 48, 1, Gtk.TextDirection.NONE, 0)
         src.set_icon(paintable, 16, 16)
 
-    @staticmethod
-    def _on_drop_motion(target, x, y):
-        state = target.get_current_event_state()
-        if state & Gdk.ModifierType.CONTROL_MASK:
-            return Gdk.DragAction.COPY
-        return Gdk.DragAction.MOVE
-
     def _on_drop(self, target, value, x, y, view):
         files = list(value.get_files()) if value is not None else []
         if not files or self.location is None:
@@ -1127,22 +1325,48 @@ class FolderView(Gtk.Box):
         if self in _VIEWS:
             _VIEWS.remove(self)
         self._cancel_search()
+        self._stop_watch()
+        if getattr(self, "_ops_handler", 0):
+            util.app().fileops.disconnect(self._ops_handler)
+            self._ops_handler = 0
         if self._cfg_handler:
             self.cfg.disconnect(self._cfg_handler)
             self._cfg_handler = 0
 
 
-def perform_drop(window, target, files, dest):
-    """Copy or move dropped files into dest, honouring Ctrl (copy) / Shift (move)."""
+def drop_action(target=None):
+    """The one drag-and-drop rule: a plain drop copies, Shift moves (Ctrl also copies)."""
+    state = target.get_current_event_state() if target is not None else 0
+    try:  # the event state can miss modifiers during a drag (e.g. on Wayland)
+        kb = Gdk.Display.get_default().get_default_seat().get_keyboard()
+        if kb is not None:
+            state |= kb.get_modifier_state()
+    except (AttributeError, TypeError):
+        pass
+    if state & Gdk.ModifierType.SHIFT_MASK and not state & Gdk.ModifierType.CONTROL_MASK:
+        return Gdk.DragAction.MOVE
+    return Gdk.DragAction.COPY
+
+
+def make_drop_target(action_for=None):
+    """A file DropTarget whose cursor (copy "+" or move) always matches what the drop does:
+    the action chosen during motion is the one perform_drop uses."""
+    target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+
+    def motion(t, x, y):
+        t._sietch_action = (action_for(t, x, y) if action_for else None) or drop_action(t)
+        return t._sietch_action
+    target.connect("enter", motion)
+    target.connect("motion", motion)
+    return target
+
+
+def perform_drop(window, target, files, dest, action=None):
+    """Copy or move dropped files into dest: the action shown during the drag, else drop_action()."""
     files = [f for f in files if f is not None and not f.equal(dest)
              and not (f.get_parent() is not None and f.get_parent().equal(dest))]
     if not files:
         return
-    state = target.get_current_event_state() if target is not None else 0
-    if state & Gdk.ModifierType.CONTROL_MASK:
-        move = False
-    elif state & Gdk.ModifierType.SHIFT_MASK:
-        move = True
-    else:
-        move = util.same_filesystem(files[0], dest)
-    util.app().fileops.copy(files, dest, window, move=move)
+    if action is None:
+        action = getattr(target, "_sietch_action", None) or drop_action(target)
+    util.app().fileops.copy(files, dest, window, move=action == Gdk.DragAction.MOVE)

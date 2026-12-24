@@ -17,6 +17,8 @@ DEFAULTS = {
     "md_max_height": 320,
     "header_bg": "default",          # default | none | any CSS color (e.g. rgba(…))
     "footer_bg": "default",
+    "md_links_in_panel": True,       # open links to .md files in the side document panel
+    "doc_width": 460,
     # Listing
     "show_hidden": False,
     "folders_first": True,
@@ -47,6 +49,7 @@ DEFAULTS = {
     # Sidebar
     "places_mode": "panel",          # panel | menu (Quick Access as a toolbar menu)
     "pinned": [],
+    "recent_destinations": [],       # last folders used with Copy To / Move To
     "servers": [],
     # Tools
     "terminal": "",                  # empty = auto-detect

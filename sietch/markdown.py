@@ -3,6 +3,7 @@
 Supports: ATX/setext headings, paragraphs, emphasis, strong, strike, inline
 code, links, autolinks, local images, fenced/indented code, block quotes,
 ordered/unordered/task lists (nested), horizontal rules and pipe tables.
+GitHub-style callouts (> [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]).
 Raw HTML is stripped (except <br>).
 """
 
@@ -10,7 +11,22 @@ import html
 import os
 import re
 
-from gi.repository import Gio, GLib, Gtk, Pango
+from gi.repository import Gio, GLib, Graphene, Gtk, Pango
+
+MARKDOWN_EXTS = (".md", ".markdown", ".mdown", ".mkd", ".mkdn")
+
+
+def is_markdown_name(name):
+    return bool(name) and name.lower().endswith(MARKDOWN_EXTS)
+
+
+def slugify(text):
+    """GitHub-style heading anchor: lower case, punctuation dropped, spaces to dashes."""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(re.sub(r"[`*~]", "", text)).strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text)
+    return text.replace(" ", "-")
 
 _FENCE = re.compile(r"^ {0,3}(```+|~~~+)\s*([\w+-]*)")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -19,6 +35,17 @@ _LIST = re.compile(r"^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$")
 _QUOTE = re.compile(r"^ {0,3}>\s?(.*)$")
 _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 _IMAGE_ONLY = re.compile(r"^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)\s*$")
+_CALLOUT = re.compile(r"^\s*\[!(\w+)\][+-]?\s*(.*)$")
+# GitHub's five alert types (plus common Obsidian aliases): css class, icon, default title
+CALLOUTS = {
+    "note": ("note", "dialog-information-symbolic", "Note"),
+    "tip": ("tip", "starred-symbolic", "Tip"),
+    "important": ("important", "emblem-important-symbolic", "Important"),
+    "warning": ("warning", "dialog-warning-symbolic", "Warning"),
+    "caution": ("caution", "dialog-error-symbolic", "Caution"),
+}
+_CALLOUT_ALIASES = {"info": "note", "hint": "tip", "success": "tip", "attention": "warning",
+                    "danger": "caution", "error": "caution", "bug": "caution"}
 _SETEXT = re.compile(r"^ {0,3}(=+|-+)\s*$")
 
 
@@ -68,7 +95,13 @@ def parse_blocks(text):
                 qm = _QUOTE.match(lines[i])
                 body.append(qm.group(1) if qm else lines[i])
                 i += 1
-            blocks.append(("quote", parse_blocks("\n".join(body))))
+            cm = _CALLOUT.match(body[0])
+            kind = cm and _CALLOUT_ALIASES.get(cm.group(1).lower(), cm.group(1).lower())
+            if kind in CALLOUTS:
+                # > [!WARNING] Optional custom title
+                blocks.append(("callout", kind, cm.group(2).strip(), parse_blocks("\n".join(body[1:]))))
+            else:
+                blocks.append(("quote", parse_blocks("\n".join(body))))
             continue
         if _LIST.match(line):
             items, i = _parse_list(lines, i)
@@ -230,17 +263,22 @@ def _attr(s):
 class MarkdownView(Gtk.Box):
     """Renders markdown text. `base_dir` is a Gio.File used for relative links/images.
 
-    on_link(uri_or_gfile) is called when a link is clicked.
+    on_link(uri_or_gfile) is called when a link is clicked; the "#section" part of a
+    local link, if any, is in MarkdownView.last_fragment while it runs.
     """
+
+    last_fragment = None
 
     def __init__(self, on_link=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.add_css_class("markdown")
         self.on_link = on_link
         self.base_dir = None
+        self._anchors = {}
 
     def set_markdown(self, text, base_dir=None):
         self.base_dir = base_dir
+        self._anchors = {}
         child = self.get_first_child()
         while child:
             nxt = child.get_next_sibling()
@@ -262,6 +300,12 @@ class MarkdownView(Gtk.Box):
             lbl = self._label(inline_markup(block[2]))
             lbl.add_css_class({1: "title-1", 2: "title-2", 3: "title-3", 4: "title-4"}.get(block[1], "heading"))
             lbl.add_css_class("md-heading")
+            slug = base = slugify(block[2])
+            n = 1
+            while slug in self._anchors:  # duplicates get -1, -2… like GitHub
+                slug = f"{base}-{n}"
+                n += 1
+            self._anchors[slug] = lbl
             if block[1] <= 2:
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
                 box.append(lbl)
@@ -288,6 +332,23 @@ class MarkdownView(Gtk.Box):
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             box.add_css_class("md-quote")
             for b in block[1]:
+                w = self._render(b, depth)
+                if w is not None:
+                    box.append(w)
+            return box
+        if kind == "callout":
+            css, icon, default_title = CALLOUTS[block[1]]
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            box.add_css_class("md-callout")
+            box.add_css_class(f"md-callout-{css}")
+            head = Gtk.Box(spacing=6)
+            head.add_css_class("md-callout-title")
+            head.append(Gtk.Image(icon_name=icon))
+            title = self._label(f"<b>{inline_markup(block[2]) if block[2] else default_title}</b>")
+            title.set_hexpand(True)
+            head.append(title)
+            box.append(head)
+            for b in block[3]:
                 w = self._render(b, depth)
                 if w is not None:
                     box.append(w)
@@ -331,12 +392,14 @@ class MarkdownView(Gtk.Box):
         grid.add_css_class("md-table")
         for c, cell in enumerate(header):
             lbl = self._label(f"<b>{inline_markup(cell)}</b>")
+            lbl.set_wrap(False)  # the table scrolls sideways; wrapped cells are measured far too tall
             lbl.set_xalign(aligns[c] if c < len(aligns) else 0)
             grid.attach(lbl, c, 0, 1, 1)
         grid.attach(Gtk.Separator(), 0, 1, max(1, len(header)), 1)
         for r, row in enumerate(rows):
             for c, cell in enumerate(row[: len(header)]):
                 lbl = self._label(inline_markup(cell))
+                lbl.set_wrap(False)
                 lbl.set_xalign(aligns[c] if c < len(aligns) else 0)
                 grid.attach(lbl, c, r + 2, 1, 1)
         sw = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -386,9 +449,25 @@ class MarkdownView(Gtk.Box):
             return Gio.File.new_for_path(href)
         return self.base_dir.resolve_relative_path(href)
 
+    def scroll_to_anchor(self, fragment):
+        """Scroll the enclosing ScrolledWindow so the heading `fragment` is at the top."""
+        widget = self._anchors.get(GLib.uri_unescape_string(fragment, None) or fragment) \
+            or self._anchors.get(slugify(fragment))
+        sw = self.get_ancestor(Gtk.ScrolledWindow)
+        if widget is None or sw is None:
+            return False
+        ok, pt = widget.compute_point(sw.get_child(), Graphene.Point())
+        if ok:
+            sw.get_vadjustment().set_value(max(0, pt.y - 8))
+        return ok
+
     def _on_activate_link(self, label, uri):
+        if uri.startswith("#"):
+            self.scroll_to_anchor(uri[1:])
+            return True
         if self.on_link is None:
             return False
+        MarkdownView.last_fragment = uri.split("#", 1)[1] if "#" in uri and "://" not in uri else None
         if uri.startswith(("http://", "https://", "mailto:", "ftp://")):
             self.on_link(uri)
             return True

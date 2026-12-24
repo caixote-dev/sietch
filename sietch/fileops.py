@@ -14,6 +14,9 @@ from . import util
 
 NOFOLLOW = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS
 Q = Gio.FileQueryInfoFlags.NONE
+# Progress counts each file as its bytes plus this much: creating many small files is slow
+# per file, so a bar based on bytes alone sits near 100% while they are still being copied.
+FILE_COST = 128 * 1024
 
 
 class Job(GObject.Object):
@@ -27,19 +30,23 @@ class Job(GObject.Object):
         self.title = title
         self.status = "Preparing…"
         self.fraction = -1.0
+        self.count = None          # (done, total) items, when known
+        self.started = time.monotonic()
         self.cancellable = Gio.Cancellable()
         self.errors = []
         self.done = False
         self._last_emit = 0
 
-    def update(self, status=None, fraction=None, force=False):
-        """Thread-safe progress update (throttled)."""
+    def update(self, status=None, fraction=None, force=False, count=None):
+        """Thread-safe progress update (throttled). count is (done, total) items."""
         now = time.monotonic()
         if not force and now - self._last_emit < 0.1:
             if status is not None:
                 self.status = status
             if fraction is not None:
                 self.fraction = fraction
+            if count is not None:
+                self.count = count
             return
         self._last_emit = now
 
@@ -48,6 +55,8 @@ class Job(GObject.Object):
                 self.status = status
             if fraction is not None:
                 self.fraction = fraction
+            if count is not None:
+                self.count = count
             self.emit("changed")
             return False
         GLib.idle_add(apply)
@@ -65,7 +74,10 @@ class FileOps(GObject.Object):
         "job-added": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
         "job-removed": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
         "undo-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "progress-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),  # any job changed
     }
+
+    SHOW_AFTER = 0.4  # seconds; quicker jobs never flash a progress bar
 
     def __init__(self):
         super().__init__()
@@ -78,7 +90,10 @@ class FileOps(GObject.Object):
     def _run(self, title, window, worker, on_done=None):
         job = Job(title)
         self.jobs.append(job)
+        job.connect("changed", lambda j: self.emit("progress-changed"))
         self.emit("job-added", job)
+        GLib.timeout_add(int(self.SHOW_AFTER * 1000) + 20,
+                         lambda: (not job.done and self.emit("progress-changed")) and False)
 
         def thread_main():
             result = None
@@ -96,6 +111,7 @@ class FileOps(GObject.Object):
             self.jobs.remove(job)
             job.emit("finished")
             self.emit("job-removed", job)
+            self.emit("progress-changed")
             if job.errors:
                 body = "\n".join(job.errors[:8])
                 if len(job.errors) > 8:
@@ -107,6 +123,37 @@ class FileOps(GObject.Object):
 
         threading.Thread(target=thread_main, daemon=True, name="sietch-job").start()
         return job
+
+    def summary(self):
+        """What the status bar shows for the running jobs, or None:
+        (text, fraction or -1 to pulse, number of jobs)."""
+        now = time.monotonic()
+        jobs = [j for j in self.jobs if not j.done and now - j.started >= self.SHOW_AFTER]
+        if not jobs:
+            return None
+        if len(jobs) == 1:
+            j = jobs[0]
+            parts = [j.title]
+            if j.count is not None and j.count[1]:
+                parts.append(f"{j.count[0]} of {j.count[1]} file{'s' if j.count[1] != 1 else ''}")
+            elif j.status:
+                parts.append(j.status)
+            fraction = j.fraction
+        else:
+            parts = [f"{len(jobs)} operations"]
+            counts = [j.count for j in jobs if j.count is not None and j.count[1]]
+            if counts:
+                done, total = sum(c[0] for c in counts), sum(c[1] for c in counts)
+                parts.append(f"{done} of {total} files")
+            known = [j.fraction for j in jobs if j.fraction >= 0]
+            fraction = sum(known) / len(jobs) if known else -1.0
+        if fraction >= 0:
+            parts.append(f"{int(fraction * 100)}%")
+        return " · ".join(parts), fraction, len(jobs)
+
+    def cancel_all(self):
+        for j in list(self.jobs):
+            j.cancel()
 
     def _push_undo(self, record, window, message):
         if record:
@@ -170,15 +217,23 @@ class FileOps(GObject.Object):
         def worker(job):
             state = {}
             record = []
-            total = 0
-            if not move or not util.same_filesystem(sources[0], dest_dir):
+            total = files = 0
+            counted = not move or not util.same_filesystem(sources[0], dest_dir)
+            if counted:
                 job.update(status="Counting…", force=True)
                 for s in sources:
-                    total += _tree_size(s, job.cancellable)
-            progress = {"done": 0, "total": max(total, 1)}
-            for src in sources:
+                    size, n = _tree_count(s, job.cancellable)
+                    total += size
+                    files += n
+            else:
+                files = len(sources)  # same-disk move: each item is a quick rename
+            progress = {"done": 0, "total": max(total + files * FILE_COST, 1), "files": 0, "nfiles": files, "counted": counted}
+            job.update(fraction=0.0, count=(0, files), force=True)
+            for i, src in enumerate(sources):
                 if job.cancellable.is_cancelled():
                     break
+                if not counted:
+                    job.update(fraction=i / len(sources), count=(i, files))
                 dest = dest_dir.get_child(src.get_basename())
                 if src.equal(dest):
                     if move:
@@ -201,6 +256,8 @@ class FileOps(GObject.Object):
                     if e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
                         break
                     job.errors.append(f"{src.get_basename()}: {e.message}")
+            if not counted:
+                job.update(fraction=1.0, count=(files, files), force=True)
             return ("move", record) if move else ("copy", record)
 
         def done(result):
@@ -229,8 +286,25 @@ class FileOps(GObject.Object):
         flags = Gio.FileCopyFlags.NOFOLLOW_SYMLINKS | Gio.FileCopyFlags.ALL_METADATA
         if dest.query_exists(None):
             flags |= Gio.FileCopyFlags.OVERWRITE
+        size = 0
+        if progress.get("counted"):  # moving to another disk copies the bytes: report them
+            try:
+                info = src.query_info("standard::type,standard::size", NOFOLLOW, job.cancellable)
+                size = info.get_size() if info.get_file_type() != Gio.FileType.DIRECTORY else 0
+            except GLib.Error:
+                pass
+        base = progress["done"]
+
+        def on_progress(current, total, *_):
+            if progress.get("counted"):
+                job.update(fraction=min(1.0, (base + current) / progress["total"]))
         try:
-            src.move(dest, flags, job.cancellable, None)
+            src.move(dest, flags, job.cancellable, on_progress, None)
+            if progress.get("counted") and not _is_dir(dest):
+                progress["done"] += size + FILE_COST
+                progress["files"] += 1
+                job.update(fraction=min(1.0, progress["done"] / progress["total"]),
+                           count=(progress["files"], progress["nfiles"]))
             return (src, dest)
         except GLib.Error as e:
             if not (e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.WOULD_RECURSE)
@@ -295,8 +369,10 @@ class FileOps(GObject.Object):
                          job.cancellable, on_progress, None)
             else:
                 raise
-        progress["done"] += info.get_size()
-        job.update(fraction=min(1.0, progress["done"] / progress["total"]))
+        progress["done"] += info.get_size() + FILE_COST
+        progress["files"] = progress.get("files", 0) + 1
+        job.update(fraction=min(1.0, progress["done"] / progress["total"]),
+                   count=(progress["files"], progress.get("nfiles", 0)))
         return created
 
     # ------------------------------------------------------------ trash / delete
@@ -310,7 +386,7 @@ class FileOps(GObject.Object):
             for i, f in enumerate(files):
                 if job.cancellable.is_cancelled():
                     break
-                job.update(status=f.get_basename(), fraction=i / len(files))
+                job.update(status=f.get_basename(), fraction=i / len(files), count=(i, len(files)))
                 path = f.get_path()
                 try:
                     f.trash(job.cancellable)
@@ -363,7 +439,7 @@ class FileOps(GObject.Object):
             for i, f in enumerate(files):
                 if job.cancellable.is_cancelled():
                     break
-                job.update(status=f.get_basename(), fraction=i / len(files))
+                job.update(status=f.get_basename(), fraction=i / len(files), count=(i, len(files)))
                 try:
                     _delete_rec(f, job.cancellable)
                 except GLib.Error as e:
@@ -614,14 +690,15 @@ def _children(f, cancellable):
     return out
 
 
-def _tree_size(f, cancellable):
+def _tree_count(f, cancellable):
+    """(bytes, files) under f; a folder itself is not counted as a file."""
     try:
         info = f.query_info("standard::type,standard::size,standard::is-symlink", NOFOLLOW, cancellable)
     except GLib.Error:
-        return 0
+        return 0, 0
     if info.get_file_type() != Gio.FileType.DIRECTORY or info.get_is_symlink():
-        return info.get_size()
-    total = 0
+        return info.get_size(), 1
+    size = n = 0
     try:
         enum = f.enumerate_children("standard::name,standard::type,standard::size,standard::is-symlink",
                                     NOFOLLOW, cancellable)
@@ -629,12 +706,15 @@ def _tree_size(f, cancellable):
             if cancellable.is_cancelled():
                 break
             if ci.get_file_type() == Gio.FileType.DIRECTORY and not ci.get_is_symlink():
-                total += _tree_size(f.get_child(ci.get_name()), cancellable)
+                s2, n2 = _tree_count(f.get_child(ci.get_name()), cancellable)
+                size += s2
+                n += n2
             else:
-                total += ci.get_size()
+                size += ci.get_size()
+                n += 1
     except GLib.Error:
         pass
-    return total
+    return size, n
 
 
 def tree_stats(f, cancellable):

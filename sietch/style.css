@@ -17,6 +17,10 @@
   border-top: 1px solid alpha(currentColor, 0.1);
 }
 .sietch-status label { opacity: 0.75; }
+.sietch-status .sietch-job-progress button { min-height: 0; padding: 0 4px; }
+.sietch-status .sietch-job-progress label { opacity: 1; }
+.sietch-status .sietch-job-progress progressbar trough,
+.sietch-status .sietch-job-progress progressbar progress { min-height: 6px; }
 
 .sietch-sidebar { background: alpha(currentColor, 0.03); }
 
@@ -38,11 +42,30 @@
   opacity: 0.85;
 }
 .markdown .md-table { padding: 4px 2px; }
+/* callouts: > [!NOTE] … */
+.markdown .md-callout {
+  border-left: 3px solid currentColor;
+  border-radius: 0 6px 6px 0;
+  padding: 6px 10px 8px 10px;
+}
+.markdown .md-callout-note { border-left-color: @blue_3; background: alpha(@blue_3, 0.08); }
+.markdown .md-callout-tip { border-left-color: @green_4; background: alpha(@green_4, 0.08); }
+.markdown .md-callout-important { border-left-color: @purple_3; background: alpha(@purple_3, 0.08); }
+.markdown .md-callout-warning { border-left-color: @yellow_5; background: alpha(@yellow_5, 0.10); }
+.markdown .md-callout-caution { border-left-color: @red_3; background: alpha(@red_3, 0.08); }
+.markdown .md-callout-note .md-callout-title { color: @blue_4; }
+.markdown .md-callout-tip .md-callout-title { color: @green_5; }
+.markdown .md-callout-important .md-callout-title { color: @purple_3; }
+.markdown .md-callout-warning .md-callout-title { color: @yellow_5; }
+.markdown .md-callout-caution .md-callout-title { color: @red_3; }
 
 /* file views */
 gridview.sietch-grid > child { padding: 8px 4px; border-radius: 8px; }
 gridview.sietch-list > child { padding: 3px 6px; border-radius: 6px; }
 columnview.data-table > listview > row > cell { padding-top: 3px; padding-bottom: 3px; }
+
+.doc-panel { background: @view_bg_color; border-left: 1px solid alpha(currentColor, 0.1); }
+.doc-panel .doc-bar { padding: 4px 6px; }
 
 .preview-pane { background: alpha(currentColor, 0.02); border-left: 1px solid alpha(currentColor, 0.1); }
 

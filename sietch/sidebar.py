@@ -71,7 +71,14 @@ class Sidebar(Gtk.Box):
         click = Gtk.GestureClick(button=0)
         click.connect("pressed", self._on_places_click)
         self.places.add_controller(click)
-        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+        from .folderview import make_drop_target
+
+        def places_action(t, x, y):  # dropping on Trash moves the files there
+            row = self._row_at(y)
+            if row is not None and row.location is not None and row.location.get_uri().startswith("trash:"):
+                return Gdk.DragAction.MOVE
+            return None
+        drop = make_drop_target(places_action)
         drop.connect("drop", self._on_places_drop)
         self.places.add_controller(drop)
         sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
@@ -437,7 +444,8 @@ class FolderTree(Gtk.Box):
         box.append(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END))
         expander.set_child(box)
         item.set_child(expander)
-        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+        from .folderview import make_drop_target
+        drop = make_drop_target()
         drop.connect("drop", self._on_drop, expander)
         expander.add_controller(drop)
 

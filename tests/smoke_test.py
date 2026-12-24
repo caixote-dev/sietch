@@ -36,6 +36,10 @@ with open(os.path.join(WORK, ".readme.MD"), "w") as fh:
     fh.write("# Header Title\n\nHello **world**\n")
 with open(os.path.join(WORK, "footer.md"), "w") as fh:
     fh.write("footer text")
+with open(os.path.join(WORK, "help.md"), "w") as fh:
+    fh.write("# Help\n\nSee [usage](sub/usage.md#install-steps).\n")
+with open(os.path.join(WORK, "sub", "usage.md"), "w") as fh:
+    fh.write("# Usage\n\n" + "filler\n\n" * 80 + "## Install steps\n\nDo it.\n\n" + "more\n\n" * 80)
 with open(os.path.join(WORK, "a.txt"), "w") as fh:
     fh.write("alpha")
 with open(os.path.join(WORK, "sub", "deep", "needle.txt"), "w") as fh:
@@ -133,7 +137,7 @@ def run_tests(app):
 
         win.activate_action("win.show-preview", None)
         wait(0.3)
-        check("preview pane toggles", view.preview.get_visible() and cfg.get("show_preview"))
+        check("preview pane toggles", view.side.get_visible() and cfg.get("show_preview"))
         select(view, "a.txt")
         wait(0.5)
         check("preview shows text", view.preview.stack.get_visible_child_name() == "text")
@@ -205,6 +209,94 @@ def run_tests(app):
             wait(1.5)
             check("undo trash", os.path.exists(os.path.join(WORK, "made.txt")))
 
+        # copy to / move to
+        from gi.repository import Adw
+        with open(os.path.join(WORK, "ct.txt"), "w") as fh:
+            fh.write("ct")
+        for _ in range(50):
+            wait(0.1)
+            if "ct.txt" in names(view):
+                break
+        view.selection.unselect_all()
+        select(view, "ct.txt")
+        labels = _menu_labels(win.build_item_menu(view))
+        check("context menu has Copy To / Move To", "Copy To" in labels and "Move To" in labels
+              and labels.count("Choose Folder…") == 2)
+        sub_uri = Gio.File.new_for_path(os.path.join(WORK, "sub")).get_uri()
+        win.activate_action("win.copy-to", GLib.Variant("s", sub_uri))
+        wait(1.0)
+        check("copy to folder", os.path.exists(os.path.join(WORK, "sub", "ct.txt"))
+              and os.path.exists(os.path.join(WORK, "ct.txt")))
+        check("destination remembered", cfg.get("recent_destinations")[0] == sub_uri)
+        deep_uri = Gio.File.new_for_path(os.path.join(WORK, "sub", "deep")).get_uri()
+        view.selection.unselect_all()
+        select(view, "ct.txt")
+        win.activate_action("win.move-to", GLib.Variant("s", deep_uri))
+        wait(1.0)
+        check("move to folder", os.path.exists(os.path.join(WORK, "sub", "deep", "ct.txt"))
+              and not os.path.exists(os.path.join(WORK, "ct.txt")))
+        view.selection.unselect_all()
+        select(view, "a.txt")
+        check("recent destinations offered", any("deep" in label for label in _menu_labels(win.build_item_menu(view))))
+        view.selection.unselect_all()
+        select(view, "sub")
+        win._transfer(view.selected_files(), Gio.File.new_for_path(os.path.join(WORK, "sub", "deep")), True)
+        wait(0.5)
+        check("refuses moving a folder into itself", os.path.isdir(os.path.join(WORK, "sub", "deep")))
+        split = next((w for w in _walk(win) if isinstance(w, Adw.SplitButton)), None)
+        check("new tab button offers New Window",
+              split is not None and "New Window" in _menu_labels(split.get_menu_model()))
+        n_windows = len(app.get_windows())
+        win.activate_action("win.new-window", None)
+        wait(0.8)
+        check("new window opens", len(app.get_windows()) == n_windows + 1)
+        for w in app.get_windows():
+            if w is not win:
+                w.close()
+        wait(0.3)
+
+        # drag and drop: a plain drop copies, Shift moves, and the cursor says the same
+        from gi.repository import Gdk
+        from sietch.folderview import drop_action, make_drop_target, perform_drop
+        with open(os.path.join(WORK, "dnd.txt"), "w") as fh:
+            fh.write("d")
+        check("plain drop action is copy", drop_action() == Gdk.DragAction.COPY)
+        t = make_drop_target()
+        shown = t.emit("motion", 5.0, 5.0)
+        check("drop cursor shows copy", shown == Gdk.DragAction.COPY)
+        perform_drop(win, t, [Gio.File.new_for_path(os.path.join(WORK, "dnd.txt"))],
+                     Gio.File.new_for_path(os.path.join(WORK, "sub")))
+        wait(1.0)
+        check("plain drop copies on the same disk", os.path.exists(os.path.join(WORK, "sub", "dnd.txt"))
+              and os.path.exists(os.path.join(WORK, "dnd.txt")))
+        t._sietch_action = Gdk.DragAction.MOVE  # as if Shift was held during the drag
+        perform_drop(win, t, [Gio.File.new_for_path(os.path.join(WORK, "dnd.txt"))],
+                     Gio.File.new_for_path(os.path.join(WORK, "sub", "deep")))
+        wait(1.0)
+        check("shift drop moves", os.path.exists(os.path.join(WORK, "sub", "deep", "dnd.txt"))
+              and not os.path.exists(os.path.join(WORK, "dnd.txt")))
+
+        # status-bar progress for file operations
+        from sietch.fileops import Job
+        ops = app.fileops
+        check("no progress shown when idle", ops.summary() is None and not view.job_box.get_visible())
+        j = Job("Copying 3 items")
+        j.started -= 5
+        j.fraction, j.count = 0.42, (12, 40)
+        ops.jobs.append(j)
+        ops.emit("progress-changed")
+        check("progress text: what, files done, percent",
+              ops.summary()[0] == "Copying 3 items · 12 of 40 files · 42%")
+        check("progress bar in the status bar", view.job_box.get_visible()
+              and abs(view.job_bar.get_fraction() - 0.42) < 1e-6)
+        fresh = Job("Moving 1 item")
+        ops.jobs.append(fresh)
+        check("quick jobs are not shown", ops.summary()[2] == 1)
+        ops.jobs.remove(fresh)
+        ops.jobs.remove(j)
+        ops.emit("progress-changed")
+        check("progress hidden when done", not view.job_box.get_visible())
+
         # archive extract
         from sietch import archive
         archive.extract(app.fileops, [loc.get_child("pack.zip")], win)
@@ -213,6 +305,31 @@ def run_tests(app):
         archive.compress(app.fileops, [loc.get_child("sub")], loc.get_child("sub.tar.gz"), "tar.gz", win)
         wait(1.0)
         check("compress tar.gz", os.path.exists(os.path.join(WORK, "sub.tar.gz")))
+
+        # GTK stall workaround: a folder created and renamed at once used to freeze the listing
+        before = view.dirlist_replacements
+        os.makedirs(os.path.join(WORK, "quick"))
+        os.rename(os.path.join(WORK, "quick"), os.path.join(WORK, "quick2"))
+        with open(os.path.join(WORK, "after-stall.txt"), "w") as fh:
+            fh.write("x")
+        for _ in range(80):
+            wait(0.1)
+            if "after-stall.txt" in names(view) and "quick2" in names(view):
+                break
+        check("listing recovers from GTK directory-list stall",
+              "after-stall.txt" in names(view) and "quick2" in names(view))
+        print(f"   (directory list replaced {view.dirlist_replacements - before} time(s))")
+        with open(os.path.join(WORK, "after-recovery.txt"), "w") as fh:
+            fh.write("x")
+        for _ in range(30):
+            wait(0.1)
+            if "after-recovery.txt" in names(view):
+                break
+        check("new list keeps watching", "after-recovery.txt" in names(view))
+        for n in ("after-stall.txt", "after-recovery.txt"):
+            os.remove(os.path.join(WORK, n))
+        os.rmdir(os.path.join(WORK, "quick2"))
+        wait(0.5)
 
         # navigation & tabs
         view.navigate(loc.get_child("sub"))
@@ -423,6 +540,73 @@ def run_tests(app):
         view.navigate(loc)
         wait(0.5)
         check("no slideshow without images", view.image_count == 0 and not win.slideshow_btn.get_visible())
+
+        # callouts
+        from sietch.markdown import parse_blocks
+        b = parse_blocks("> [!WARNING]\n> careful\n\n> [!tip] Custom\n> x\n\n> [!NOPE]\n> y\n\n> plain")
+        check("callout parsed", b[0][0] == "callout" and b[0][1] == "warning" and b[0][3][0] == ("para", "careful"))
+        check("callout custom title, any case", b[1][:3] == ("callout", "tip", "Custom"))
+        check("unknown callout and plain quote stay quotes", b[2][0] == "quote" and b[3][0] == "quote")
+        view.preview.md.set_markdown("> [!NOTE]\n> body")
+        check("callout renders title", "Note" in _all_text(view.preview.md) and "[!NOTE]" not in _all_text(view.preview.md))
+
+        # print file list (exported straight to PDF, no dialog)
+        from sietch import printlist
+        view.navigate(Gio.File.new_for_path(WORK))
+        wait(0.5)
+        for _ in range(100):
+            if not view.dirlist.is_loading():
+                break
+            wait(0.1)
+        rows, _ = printlist.collect_rows(view, False)
+        check("print list follows the view", [r.info.get_name() for r in rows] == names(view))
+        rows, _ = printlist.collect_rows(view, True)
+        deep = [r for r in rows if r.info.get_name() == "needle.txt"]
+        check("print list walks subfolders", deep and deep[0].depth == 2)
+        rows, truncated = printlist.collect_rows(view, True, limit=3)
+        check("print list row limit", len(rows) == 3 and truncated)
+        pdf = os.path.join(TMP, "list.pdf")
+        printlist._include_subfolders = True
+        res = printlist.print_folder(win, view, export_path=pdf)
+        printlist._include_subfolders = False
+        with open(pdf, "rb") as fh:
+            head = fh.read(5)
+        check("print list exports a PDF", res == Gtk.PrintOperationResult.APPLY and head == b"%PDF-")
+        printlist.print_folder(win, view)
+        wait(1.5)
+        pdlg = [w for w in Gtk.Window.list_toplevels() if isinstance(w, Gtk.PrintUnixDialog)]
+        check("print dialog opens inside Sietch (not the portal) with the File List tab",
+              pdlg and any(isinstance(w, Gtk.CheckButton) and w.get_label() == "Include subfolders"
+                           for w in _walk(pdlg[0])))
+        for d in pdlg:
+            d.destroy()
+        check("print entry in background menu", "Print File List…" in _menu_labels(win.build_background_menu(view)))
+
+        # document panel
+        view.navigate(Gio.File.new_for_path(WORK))
+        wait(0.5)
+        view.selection.unselect_all()
+        select(view, "help.md")
+        check("context menu offers document panel",
+              "Open in Document Panel" in _menu_labels(win.build_item_menu(view)))
+        view.preview.md.set_markdown("[help](help.md)", Gio.File.new_for_path(WORK))
+        link = next(w for w in _walk(view.preview.md) if isinstance(w, Gtk.Label) and "help" in w.get_text())
+        link.emit("activate-link", "help.md")
+        wait(0.5)
+        check("md link opens in document panel", view.doc_open()
+              and view.doc_panel.current().get_basename() == "help.md")
+        dlink = next(w for w in _walk(view.doc_panel.md) if isinstance(w, Gtk.Label) and "usage" in w.get_text())
+        dlink.emit("activate-link", "sub/usage.md#install-steps")
+        wait(0.8)
+        check("link inside panel navigates panel", view.doc_panel.current().get_basename() == "usage.md"
+              and view.doc_panel.back_btn.get_sensitive())
+        check("fragment scrolls to heading", view.doc_panel.sw.get_vadjustment().get_value() > 100)
+        view.doc_panel.go(-1)
+        wait(0.5)
+        check("panel back button", view.doc_panel.current().get_basename() == "help.md")
+        view.close_doc()
+        wait(0.2)
+        check("closing panel hides side area", not view.doc_open() and not view.side.get_visible())
 
         # sidebar has entries
         check("sidebar rows", win.sidebar.places.get_first_child() is not None)
