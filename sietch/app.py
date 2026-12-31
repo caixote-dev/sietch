@@ -39,6 +39,10 @@ ACCELS = {
     "win.print": ["<Control>p"],
     "win.open-places": ["F4"],
     "win.slideshow": ["F11"],
+    "win.split-view": ["F3"],
+    "win.focus-other-pane": ["F6"],
+    "win.copy-to-other": ["<Control><Shift>F5"],
+    "win.move-to-other": ["<Control><Shift>F6"],
     "app.quit": ["<Control>q"],
 }
 
@@ -74,7 +78,11 @@ class SietchApp(Adw.Application):
             locs = [Gio.File.new_for_uri(u) for u in entry.get("tabs", []) if u]
             locs = [f for f in locs if f.get_path() is None or os.path.exists(f.get_path())]
             if locs:
-                self.new_window(locs, entry.get("active", 0))
+                split = entry.get("split")
+                if split:
+                    sf = Gio.File.new_for_uri(split)
+                    split = sf if sf.get_path() is None or os.path.exists(sf.get_path()) else None
+                self.new_window(locs, entry.get("active", 0), split or None)
                 restored = True
         if not restored:
             self.new_window()
@@ -88,9 +96,9 @@ class SietchApp(Adw.Application):
             return
         self.new_window(list(files))
 
-    def new_window(self, locations=None, active=0):
+    def new_window(self, locations=None, active=0, split=None):
         from .window import SietchWindow
-        win = SietchWindow(self, locations, active)
+        win = SietchWindow(self, locations, active, split)
         win.present()
         return win
 
@@ -108,7 +116,11 @@ class SietchApp(Adw.Application):
                 continue
             tabs, active = win.tab_locations()
             if tabs:
-                session.append({"tabs": tabs, "active": active})
+                entry = {"tabs": tabs, "active": active}
+                split = win.split_location() if hasattr(win, "split_location") else None
+                if split:
+                    entry["split"] = split
+                session.append(entry)
         if session:
             self.config.set("session", session, notify=False)
         return False

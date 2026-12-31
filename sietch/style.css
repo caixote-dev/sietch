@@ -24,6 +24,11 @@
 
 .sietch-sidebar { background: alpha(currentColor, 0.03); }
 
+/* split view: two file panes, the active one marked with an accent line */
+.sietch-split .sietch-pane { border-top: 2px solid alpha(currentColor, 0.08); }
+.sietch-split .sietch-pane.active { border-top-color: @accent_bg_color; }
+.sietch-split .sietch-pane:not(.active) .sietch-status { opacity: 0.7; }
+
 /* markdown header / footer panels */
 .md-panel { padding: 0 4px; }
 .md-panel .md-toggle { min-width: 24px; min-height: 24px; padding: 0; opacity: 0.55; }

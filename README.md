@@ -40,7 +40,7 @@ Download `sietch_*_all.deb` from the [latest release](https://github.com/caixote
 then install it (apt pulls in the GTK libraries it needs):
 
 ```sh
-sudo apt install ./sietch_1.0.1_all.deb
+sudo apt install ./sietch_1.0.2_all.deb
 ```
 
 Requires Debian 13 or Ubuntu 24.10 or newer (GTK 4.12 and libadwaita 1.6). Everything it
@@ -50,7 +50,7 @@ To build the package yourself from a checkout:
 
 ```sh
 packaging/build-deb.sh
-sudo apt install ./dist/sietch_1.0.1_all.deb
+sudo apt install ./dist/sietch_1.0.2_all.deb
 ```
 
 ### Without root
@@ -78,6 +78,7 @@ xdg-mime default org.sietch.Sietch.desktop inode/directory
 |---|---|
 | Tabs | Ctrl+T, Ctrl+W, Ctrl+Shift+T to reopen; drag a tab out to make a new window; middle-click a folder to open it in a tab; drop files on a tab to copy them there (Shift moves) |
 | Windows | Ctrl+N, the arrow next to the new-tab button, or "Open in New Window" from any context menu |
+| Split view | F3 or the split button shows a second file pane beside the tabs, starting in the same folder. Click a pane (or press F6) to make it active: the address bar, search, toolbar and shortcuts follow it. **Copy to Other Pane** / **Move to Other Pane** on the right-click menu (Ctrl+Shift+F5 / Ctrl+Shift+F6), drag and drop between panes, and **Swap Panes** in the menu. The split is kept with the session |
 | Sidebar | Quick Access (Home, Desktop, Documents…, your pinned folders, Recent, Trash), This Computer with USB drives and partitions (mount/eject), Network. Can be shown as a menu button in the toolbar instead (F4), leaving the sidebar to the folder tree |
 | Folder tree | Lazy-loading tree of Home and File System; drop files onto a folder to move them there |
 | Network | Browse Network, **Connect to Server…** for `smb://`, `sftp://`, `ftp://`, `davs://` and `nfs://` (saved to the sidebar); credentials are asked through the standard GNOME dialog |

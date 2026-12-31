@@ -5,10 +5,11 @@ import fnmatch
 import os
 import threading
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gtk, Pango
 
 from . import thumbnails, util
 from .docpanel import DocPanel
+from .folderlist import FolderList
 from .markdown import MarkdownView, is_markdown_name
 from .preview import PreviewPane
 
@@ -34,13 +35,6 @@ ICON_SIZES = {"icons": 64, "large": 128}
 
 SEARCH_LIMIT = 5000
 
-# GTK 4.18's Gtk.DirectoryList stops applying monitor events for good when an item is
-# created and renamed before its info query finishes (e.g. a folder made and then renamed
-# by Compress or Extract). A watchdog compares the list with the disk for the names that
-# changed and swaps in a fresh list when they disagree twice in a row.
-WATCH_DELAY_MS = 1500
-WATCH_MAX_NAMES = 200
-
 
 def _order(a, b):
     if a < b:
@@ -63,6 +57,7 @@ class Cell(Gtk.Box):
         self.bound_uri = None
         self.image = None
         self.label = None
+        self.rebind = None  # re-runs the factory's bind, after the item's info changed in place
 
 
 _VIEWS = []
@@ -94,11 +89,6 @@ class FolderView(Gtk.Box):
         self._mount_tried = False
         self._md_check_id = 0
         self._status_id = 0
-        self._watch = None          # our own Gio.FileMonitor for the stall watchdog
-        self._watch_names = set()
-        self._watch_all = False     # too many names changed: compare the whole folder
-        self._watch_id = 0
-        self._watch_suspect = None  # names that disagreed at the previous check
         self.dirlist_replacements = 0
         self._md_state = {"header": None, "footer": None}
         self.image_count = 0
@@ -240,6 +230,7 @@ class FolderView(Gtk.Box):
     def _col_setup(self, factory, item, cid):
         cell = Cell(spacing=8)
         cell.list_item = item
+        cell.rebind = lambda: self._col_bind(factory, item, cid)
         if cid == "name":
             cell.image = Gtk.Image(pixel_size=20)
             cell.append(cell.image)
@@ -378,6 +369,7 @@ class FolderView(Gtk.Box):
             cell.append(cell.image)
             cell.append(cell.label)
             self._attach_drag(cell)
+            cell.rebind = lambda: bind(fac, item)
             item.set_child(cell)
 
         def bind(fac, item):
@@ -409,6 +401,7 @@ class FolderView(Gtk.Box):
             cell.append(cell.image)
             cell.append(cell.label)
             self._attach_drag(cell)
+            cell.rebind = lambda: bind(fac, item)
             item.set_child(cell)
 
         def bind(fac, item):
@@ -492,7 +485,6 @@ class FolderView(Gtk.Box):
         self.columns["location"].set_title("Original Location" if gfile.get_uri().startswith("trash:") else "Location")
         self.filter_model.set_model(self.dirlist)
         self.dirlist.set_file(gfile)
-        self._start_watch(gfile)
         self.filter.changed(Gtk.FilterChange.DIFFERENT)
         self.preview.clear()
         self._apply_view_mode()
@@ -502,21 +494,20 @@ class FolderView(Gtk.Box):
     def reload(self):
         if self.location is None:
             return
-        # a fresh list, so Refresh also recovers from the GTK stall described above
         self._replace_dirlist()
         self._md_state = {"header": None, "footer": None}
 
-    # -- directory list and stall watchdog
+    # -- directory list (our own FolderList: see folderlist.py for why not Gtk.DirectoryList)
     def _new_dirlist(self):
-        dl = Gtk.DirectoryList.new(ATTRS, None)
-        dl.set_monitored(True)
+        dl = FolderList(ATTRS)
         dl._handlers = [dl.connect("notify::loading", self._on_loading),
                         dl.connect("notify::error", self._on_error),
-                        dl.connect("items-changed", self._on_dir_items_changed)]
+                        dl.connect("items-changed", self._on_dir_items_changed),
+                        dl.connect("infos-changed", lambda d, infos: self._apply_changed_infos(infos))]
         return dl
 
     def _replace_dirlist(self):
-        """Swap in a new Gtk.DirectoryList for the current folder, keeping the selection."""
+        """Swap in a fresh list for the current folder (Refresh), keeping the selection."""
         old = self.dirlist
         for h in old._handlers:
             old.disconnect(h)
@@ -525,7 +516,6 @@ class FolderView(Gtk.Box):
         self.dirlist.set_file(self.location)
         if self.filter_model.get_model() is old:  # not while showing recursive search results
             self.filter_model.set_model(self.dirlist)
-        old.set_monitored(False)
         old.set_file(None)
         self.dirlist_replacements += 1
         if keep:
@@ -538,79 +528,35 @@ class FolderView(Gtk.Box):
                         self.selection.select_item(i, False)
             hid = self.dirlist.connect("notify::loading", reselect)
 
-    def _start_watch(self, gfile):
-        self._stop_watch()
-        if not gfile.is_native() or gfile.get_path() is None:
-            return  # remote folders: checking the disk would block; trash/recent are virtual
-        try:
-            self._watch = gfile.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
-        except GLib.Error:
-            return
-        self._watch.connect("changed", self._on_watch_event)
-
-    def _stop_watch(self):
-        if self._watch is not None:
-            self._watch.cancel()
-            self._watch = None
-        if self._watch_id:
-            GLib.source_remove(self._watch_id)
-            self._watch_id = 0
-        self._watch_names.clear()
-        self._watch_all = False
-        self._watch_suspect = None
-
-    def _on_watch_event(self, monitor, f, other, event):
-        E = Gio.FileMonitorEvent
-        if event not in (E.CREATED, E.DELETED, E.RENAMED, E.MOVED_IN, E.MOVED_OUT):
-            return
-        for g in (f, other):
-            if g is None or self._watch_all:
-                continue
-            parent = g.get_parent()
-            if parent is not None and self.location is not None and parent.equal(self.location):
-                self._watch_names.add(g.get_basename())
-                if len(self._watch_names) > WATCH_MAX_NAMES:
-                    self._watch_all = True
-                    self._watch_names.clear()
-        self._schedule_watch_check()
-
-    def _schedule_watch_check(self):
-        if self._watch_id:
-            GLib.source_remove(self._watch_id)
-        self._watch_id = GLib.timeout_add(WATCH_DELAY_MS, self._watch_check)
-
-    def _watch_check(self):
-        self._watch_id = 0
-        if self.location is None or self.dirlist.is_loading():
-            if self.location is not None:
-                self._schedule_watch_check()
-            return False
-        listed = {self.dirlist.get_item(i).get_name() for i in range(self.dirlist.get_n_items())}
-        path = self.location.get_path()
-        if self._watch_all:
-            try:
-                on_disk = set(os.listdir(path))
-            except OSError:
-                on_disk = listed
-            wrong = listed ^ on_disk
-        else:
-            wrong = {n for n in self._watch_names if (n in listed) != os.path.lexists(os.path.join(path, n))}
-        self._watch_names.clear()
-        self._watch_all = False
-        if not wrong:
-            self._watch_suspect = None
-        elif self._watch_suspect is None:
-            # GTK may just be slow (a big burst of changes): look again before acting
-            self._watch_suspect = wrong
-            if len(wrong) > WATCH_MAX_NAMES:
-                self._watch_all = True
-            else:
-                self._watch_names |= wrong
-            self._schedule_watch_check()
-        else:
-            self._watch_suspect = None
-            self._replace_dirlist()
-        return False
+    def _apply_changed_infos(self, infos):
+        ids = {id(i) for i in infos}
+        for view in (self.columnview, self.listview, self.gridview):
+            stack = [view]
+            while stack:
+                w = stack.pop()
+                if isinstance(w, Cell):
+                    item = w.list_item.get_item() if w.list_item is not None else None
+                    if item is not None and id(item) in ids and w.rebind is not None:
+                        w.rebind()
+                    continue
+                child = w.get_first_child()
+                while child is not None:
+                    stack.append(child)
+                    child = child.get_next_sibling()
+        col = self.columnview.get_sorter().get_primary_sort_column()
+        if col is not None and col.get_id() != "name":
+            # the order may have changed; resorting drops the selection of moved rows
+            keep = {i.get_name() for i in self.selected_infos()}
+            col.get_sorter().changed(Gtk.SorterChange.DIFFERENT)
+            if keep and {i.get_name() for i in self.selected_infos()} != keep:
+                for i in range(self.sort_model.get_n_items()):
+                    if self.sort_model.get_item(i).get_name() in keep:
+                        self.selection.select_item(i, False)
+        sel = self.selected_infos()
+        if len(sel) == 1 and id(sel[0]) in ids:
+            self._on_selection_changed()  # refresh the preview of the changed file
+        self._schedule_status()
+        self._schedule_md_check(0)
 
     def can_go_back(self):
         return bool(self.back_stack)
@@ -920,6 +866,7 @@ class FolderView(Gtk.Box):
         self.job_box = box
         ops = util.app().fileops
         self._ops_handler = ops.connect("progress-changed", self._on_job_progress)
+        self._ops_finished_handler = ops.connect("finished", lambda o: self.dirlist.resync())
         GLib.idle_add(lambda: self._on_job_progress(ops) and False)
         return box
 
@@ -1285,8 +1232,10 @@ class FolderView(Gtk.Box):
         dest = self.location
         # translate coordinates from the scrolled window to the view
         sw = target.get_widget()
-        ok, vx, vy = sw.translate_coordinates(view, x, y)
-        cell = self._cell_at(view, vx, vy) if ok else None
+        # compute_point, not translate_coordinates: PyGObject 3.50 returns (x, y) or None for
+        # the latter, so unpacking three values raised and every drop on a file list failed
+        ok, pt = sw.compute_point(view, Graphene.Point().init(x, y))
+        cell = self._cell_at(view, pt.x, pt.y) if ok else None
         if isinstance(cell, Cell):
             info = cell.list_item.get_item()
             if util.is_dir(info):
@@ -1325,9 +1274,10 @@ class FolderView(Gtk.Box):
         if self in _VIEWS:
             _VIEWS.remove(self)
         self._cancel_search()
-        self._stop_watch()
+        self.dirlist.set_file(None)
         if getattr(self, "_ops_handler", 0):
             util.app().fileops.disconnect(self._ops_handler)
+            util.app().fileops.disconnect(self._ops_finished_handler)
             self._ops_handler = 0
         if self._cfg_handler:
             self.cfg.disconnect(self._cfg_handler)

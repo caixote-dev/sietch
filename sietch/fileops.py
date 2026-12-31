@@ -75,6 +75,9 @@ class FileOps(GObject.Object):
         "job-removed": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
         "undo-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "progress-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),  # any job changed
+        # an operation finished: open folders re-check their listing, as change
+        # notification is missing for many remote folders
+        "finished": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
     SHOW_AFTER = 0.4  # seconds; quicker jobs never flash a progress bar
@@ -112,6 +115,7 @@ class FileOps(GObject.Object):
             job.emit("finished")
             self.emit("job-removed", job)
             self.emit("progress-changed")
+            self.emit("finished")
             if job.errors:
                 body = "\n".join(job.errors[:8])
                 if len(job.errors) > 8:
@@ -505,6 +509,7 @@ class FileOps(GObject.Object):
             util.show_error(window, "Rename failed", e.message)
             return None
         self._push_undo(("rename", new_file, gfile.get_basename()), window, None)
+        self.emit("finished")
         return new_file
 
     def new_folder(self, parent, name, window):
@@ -515,6 +520,7 @@ class FileOps(GObject.Object):
             util.show_error(window, "Could not create folder", e.message)
             return None
         self._push_undo(("create", target), window, None)
+        self.emit("finished")
         return target
 
     def new_file(self, parent, name, window, template=None):
@@ -528,6 +534,7 @@ class FileOps(GObject.Object):
             util.show_error(window, "Could not create file", e.message)
             return None
         self._push_undo(("create", target), window, None)
+        self.emit("finished")
         return target
 
     # ------------------------------------------------------------ undo
@@ -539,6 +546,10 @@ class FileOps(GObject.Object):
             return
         record = self.undo_stack.pop()
         self.emit("undo-changed")
+        self._undo(record, window)
+        self.emit("finished")  # the quick undos run here; the others emit again when done
+
+    def _undo(self, record, window):
         kind = record[0]
         if kind == "rename":
             _, new_file, old_name = record

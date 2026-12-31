@@ -151,6 +151,43 @@ def is_textual(content_type):
     return Gio.content_type_is_a(content_type, "text/plain")
 
 
+def is_runnable(info):
+    """A local program the user can run: executable, and a binary or a script with #!.
+    (Text files on FAT/NTFS drives carry the execute bit too; they do not count.)"""
+    if info is None or info.get_file_type() != Gio.FileType.REGULAR:
+        return False
+    f = info_file(info)
+    path = f.get_path() if f is not None else None
+    if not path or not os.access(path, os.X_OK):
+        return False
+    ctype = info.get_content_type() or ""
+    if not Gio.content_type_can_be_executable(ctype):
+        return False
+    if Gio.content_type_is_a(ctype, "text/plain"):
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(2) == b"#!"
+        except OSError:
+            return False
+    return True
+
+
+def run_program(path, window=None, in_terminal=False):
+    """Start an executable file in its own folder, detached from Sietch."""
+    folder = os.path.dirname(path)
+    argv = [path]
+    if in_terminal:
+        from .commands import terminal_argv
+        argv = terminal_argv(argv)
+        if argv is None:
+            show_error(window, "No terminal found", "Set a terminal command in Preferences.")
+            return
+    try:
+        subprocess.Popen(argv, cwd=folder, start_new_session=True, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        show_error(window, f"Could not run “{os.path.basename(path)}”", e.strerror or str(e))
+
+
 def launch_default(gfile, window=None):
     launcher = Gtk.FileLauncher.new(gfile)
 

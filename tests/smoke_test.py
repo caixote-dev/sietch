@@ -306,7 +306,15 @@ def run_tests(app):
         wait(1.0)
         check("compress tar.gz", os.path.exists(os.path.join(WORK, "sub.tar.gz")))
 
-        # GTK stall workaround: a folder created and renamed at once used to freeze the listing
+        # a folder without change notification (as many remote ones) still shows our own operations
+        view.dirlist._monitor.cancel()
+        app.fileops.new_folder(loc, "unwatched", win)
+        wait(0.5)
+        check("own operation shows without change notification", "unwatched" in names(view))
+        view.reload()
+        wait(0.5)
+
+        # a folder created and renamed at once froze Gtk.DirectoryList (GTK 4.18); FolderList copes
         before = view.dirlist_replacements
         os.makedirs(os.path.join(WORK, "quick"))
         os.rename(os.path.join(WORK, "quick"), os.path.join(WORK, "quick2"))
@@ -607,6 +615,71 @@ def run_tests(app):
         view.close_doc()
         wait(0.2)
         check("closing panel hides side area", not view.doc_open() and not view.side.get_visible())
+
+        # split view
+        main = win.main_view()
+        main.navigate(Gio.File.new_for_path(WORK))
+        wait(0.5)
+        win.activate_action("win.split-view", None)
+        wait(0.8)
+        second = win.second
+        check("split opens a second pane in the same folder",
+              second is not None and second.location.equal(main.location) and win.current() is second)
+        second.navigate(Gio.File.new_for_path(os.path.join(WORK, "sub")))
+        wait(0.6)
+        check("address bar follows active pane", win.get_title().startswith("sub"))
+        win.activate_action("win.focus-other-pane", None)
+        wait(0.3)
+        check("F6 switches to the other pane", win.current() is main)
+        with open(os.path.join(WORK, "split.txt"), "w") as fh:
+            fh.write("s")
+        wait(0.8)
+        select(main, "split.txt")
+        wait(0.2)
+        check("item menu offers copy to other pane", "Copy to Other Pane" in _menu_labels(win.build_item_menu(main)))
+        win.activate_action("win.move-to-other", None)
+        wait(1.5)
+        check("move to other pane", os.path.exists(os.path.join(WORK, "sub", "split.txt"))
+              and not os.path.exists(os.path.join(WORK, "split.txt")))
+        # dropping on the other pane's file list (through its own drop handler)
+        from gi.repository import Gdk
+        sw = second.view_stack.get_child_by_name(second._view_target)
+        drop_t = next(c for c in sw.observe_controllers() if isinstance(c, Gtk.DropTarget))
+        with open(os.path.join(WORK, "dragged.txt"), "w") as fh:
+            fh.write("d")
+        ok = second._on_drop(drop_t, Gdk.FileList.new_from_list([Gio.File.new_for_path(
+            os.path.join(WORK, "dragged.txt"))]), 5.0, 400.0, second.active_view())
+        wait(1.5)
+        check("drop on the other pane copies", ok and os.path.exists(os.path.join(WORK, "sub", "dragged.txt")))
+        check("other pane lists the dropped file", "dragged.txt" in names(second))
+        # a file written to after it was listed shows its new size
+        with open(os.path.join(WORK, "sub", "dragged.txt"), "a") as fh:
+            fh.write("x" * 4999)
+        wait(1.5)
+        sizes = {second.dirlist.get_item(i).get_name(): second.dirlist.get_item(i).get_size()
+                 for i in range(second.dirlist.get_n_items())}
+        check("pane shows the new size of a changed file", sizes.get("dragged.txt") == 5000)
+        check("session keeps the split", (win.split_location() or "").endswith("/sub"))
+        win.activate_action("win.split-view", None)
+        wait(0.3)
+        check("split closes", win.second is None and not win.second_pane.get_visible() and win.current() is main)
+
+        # Run: offered for executable programs and scripts, not for plain files
+        script = os.path.join(WORK, "hello.sh")
+        with open(script, "w") as fh:
+            fh.write("#!/bin/sh\npwd > ran.txt\n")
+        os.chmod(script, 0o755)
+        wait(0.8)
+        main.selection.unselect_all()
+        select(main, "hello.sh")
+        check("item menu offers Run for a script", "Run" in _menu_labels(win.build_item_menu(main)))
+        win.activate_action("win.run", None)
+        wait(1.0)
+        ran = os.path.join(WORK, "ran.txt")
+        check("Run starts the script in its folder", os.path.exists(ran) and open(ran).read().strip() == WORK)
+        main.selection.unselect_all()
+        select(main, "a.txt")
+        check("no Run for a plain file", "Run" not in _menu_labels(win.build_item_menu(main)))
 
         # sidebar has entries
         check("sidebar rows", win.sidebar.places.get_first_child() is not None)

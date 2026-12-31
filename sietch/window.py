@@ -15,7 +15,7 @@ SORT_CHOICES = [("name", "Name"), ("size", "Size"), ("type", "Type"), ("modified
 
 
 class SietchWindow(Adw.ApplicationWindow):
-    def __init__(self, app, locations=None, active=0):
+    def __init__(self, app, locations=None, active=0, split=None):
         super().__init__(application=app)
         self.cfg = app.config
         self.fileops = app.fileops
@@ -23,6 +23,8 @@ class SietchWindow(Adw.ApplicationWindow):
         self._closed_tabs = []
         self._search_handler = 0
         self._search_timeout = 0
+        self.second = None          # the second file pane while the window is split
+        self._second_active = False
         w, h = self.cfg.get("window_size")
         self.set_default_size(w, h)
         self.set_title("Sietch")
@@ -44,6 +46,8 @@ class SietchWindow(Adw.ApplicationWindow):
             self.add_tab(loc, select=False)
         if self.tab_view.get_n_pages():
             self.tab_view.set_selected_page(self.tab_view.get_nth_page(min(active, self.tab_view.get_n_pages() - 1)))
+        if split:
+            self.set_split(True, split, focus=False)
         self._on_selected_page_changed()
 
     # ================================================================ UI
@@ -173,6 +177,10 @@ class SietchWindow(Adw.ApplicationWindow):
                                        tooltip_text="Preview pane (Alt+P)")
         preview_btn.add_css_class("flat")
         cmd.append(preview_btn)
+        split_btn = Gtk.ToggleButton(icon_name="view-paged-symbolic", action_name="win.split-view",
+                                     tooltip_text="Split into two file panes (F3)")
+        split_btn.add_css_class("flat")
+        cmd.append(split_btn)
         self.jobs_btn = Gtk.MenuButton(icon_name="emblem-synchronizing-symbolic", tooltip_text="File operations",
                                        visible=False)
         self.jobs_btn.add_css_class("flat")
@@ -197,13 +205,34 @@ class SietchWindow(Adw.ApplicationWindow):
         self.places_btn.set_popover(self.sidebar.menu_popover)
         self.places_btn.set_visible(self.cfg.get("places_mode") == "menu")
         self.paned.set_start_child(self.sidebar)
-        self.paned.set_end_child(self.tab_view)
+
+        # main pane (tabs) and, when split, a second file pane beside it
+        self.main_pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        self.main_pane.add_css_class("sietch-pane")
+        self.main_pane.append(self.tab_view)
+        self.tab_view.set_vexpand(True)
+        self.second_pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, visible=False)
+        self.second_pane.add_css_class("sietch-pane")
+        self.split_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.split_paned.set_start_child(self.main_pane)
+        self.split_paned.set_end_child(self.second_pane)
+        self.split_paned.set_shrink_start_child(False)
+        self.split_paned.set_shrink_end_child(False)
+        for pane, second in ((self.main_pane, False), (self.second_pane, True)):
+            focus = Gtk.EventControllerFocus()
+            focus.connect("enter", lambda c, s=second: self._set_active_pane(s))
+            pane.add_controller(focus)
+            click = Gtk.GestureClick(button=0)
+            click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            click.connect("pressed", lambda g, n, x, y, s=second: self._set_active_pane(s))
+            pane.add_controller(click)
+        self.paned.set_end_child(self.split_paned)
         self.paned.set_position(self.cfg.get("sidebar_width") or 250)
         self.paned.connect("notify::position",
                            lambda p, _: self.cfg.set("sidebar_width", p.get_position(), notify=False))
         toolbar_view.set_content(self.paned)
 
-        self.search.set_key_capture_widget(self.tab_view)
+        self.search.set_key_capture_widget(self.split_paned)
 
     # ---------------------------------------------------------------- menus
     def _main_menu(self):
@@ -217,6 +246,8 @@ class SietchWindow(Adw.ApplicationWindow):
         s2 = Gio.Menu()
         s2.append("Show Hidden Files", "win.show-hidden")
         s2.append("Show Preview Pane", "win.show-preview")
+        s2.append("Split View", "win.split-view")
+        s2.append("Swap Panes", "win.swap-panes")
         m.append_section(None, s2)
         sp = Gio.Menu()
         sp.append("Print File List…", "win.print")
@@ -287,6 +318,8 @@ class SietchWindow(Adw.ApplicationWindow):
         show.append_submenu("Columns", cols)
         show.append("Hidden Files", "win.show-hidden")
         show.append("Preview Pane", "win.show-preview")
+        show.append("Split View", "win.split-view")
+        show.append("Swap Panes", "win.swap-panes")
         show.append("Quick Access as Menu", "win.places-menu")
         m.append_section(None, show)
         return m
@@ -312,6 +345,9 @@ class SietchWindow(Adw.ApplicationWindow):
 
         s = Gio.Menu()
         s.append("Open", "win.open")
+        if not in_trash and all(util.is_runnable(i) for i in infos):
+            s.append("Run", "win.run")
+            s.append("Run in Terminal", "win.run-terminal")
         if all_dirs:
             s.append("Open in New Tab", "win.open-tab")
             s.append("Open in New Window", "win.open-window")
@@ -347,6 +383,11 @@ class SietchWindow(Adw.ApplicationWindow):
         e.append("Copy Path", "win.copy-path")
         m.append_section(None, e)
         ct = Gio.Menu()
+        other = self.other_view(view)
+        if other is not None and other.location is not None and view.location is not None \
+                and not other.location.equal(view.location):
+            ct.append("Copy to Other Pane", "win.copy-to-other")
+            ct.append("Move to Other Pane", "win.move-to-other")
         ct.append_submenu("Copy To", self._destinations_menu("win.copy-to", view))
         ct.append_submenu("Move To", self._destinations_menu("win.move-to", view))
         m.append_section(None, ct)
@@ -568,6 +609,10 @@ class SietchWindow(Adw.ApplicationWindow):
             "new-tab": lambda: self.add_tab(self.current().location if self.current() else None),
             "new-window": lambda: util.app().new_window([self.current().location] if self.current() else None),
             "close-tab": self._close_current_tab,
+            "swap-panes": self._swap_panes,
+            "focus-other-pane": self._focus_other_pane,
+            "copy-to-other": lambda: self._copy_to_other(False),
+            "move-to-other": lambda: self._copy_to_other(True),
             "reopen-tab": self._reopen_tab,
             "back": lambda: self._cv("go_back"),
             "forward": lambda: self._cv("go_forward"),
@@ -579,6 +624,8 @@ class SietchWindow(Adw.ApplicationWindow):
             "open-tab": lambda: self._cv("open_selected", "tab"),
             "open-window": lambda: self._cv("open_selected", "window"),
             "open-doc": lambda: self._sel_files() and self._cv("open_doc", self._sel_files()[0]),
+            "run": lambda: self._run_selected(False),
+            "run-terminal": lambda: self._run_selected(True),
             "cut": lambda: self._clip(True),
             "copy": lambda: self._clip(False),
             "paste": self._paste,
@@ -643,6 +690,9 @@ class SietchWindow(Adw.ApplicationWindow):
                                           GLib.Variant("b", self.cfg.get("places_mode") == "menu"))
         a.connect("activate", lambda act, p: self.cfg.set(
             "places_mode", "panel" if self.cfg.get("places_mode") == "menu" else "menu"))
+        self.add_action(a)
+        a = Gio.SimpleAction.new_stateful("split-view", None, GLib.Variant("b", False))
+        a.connect("activate", lambda act, p: self.set_split(self.second is None))
         self.add_action(a)
         a = Gio.SimpleAction.new("open-places", None)
         a.connect("activate", lambda *_: self.places_btn.get_visible() and self.places_btn.popup())
@@ -728,6 +778,13 @@ class SietchWindow(Adw.ApplicationWindow):
         en("undo", self.fileops.can_undo())
         en("terminal", v and v.location is not None and v.location.get_path())
         en("reopen-tab", self._closed_tabs)
+        other = self.other_view(v) if v else None
+        movable = bool(sel and other is not None and other.location is not None and v.location is not None
+                       and not other.location.equal(v.location))
+        en("copy-to-other", movable)
+        en("move-to-other", movable)
+        en("swap-panes", self.second is not None)
+        en("focus-other-pane", self.second is not None)
 
     def _cv(self, method, *args):
         v = self.current()
@@ -824,6 +881,14 @@ class SietchWindow(Adw.ApplicationWindow):
                 pinned.remove(u)
         self.cfg.set("pinned", pinned)
 
+    def _run_selected(self, in_terminal):
+        v = self.current()
+        infos = v.selected_infos() if v else []
+        if not infos or not all(util.is_runnable(i) for i in infos):
+            return  # also guards the shortcut-less action against stale selections
+        for info in infos:
+            util.run_program(util.info_file(info).get_path(), self, in_terminal)
+
     def _terminal(self):
         v = self.current()
         if v and v.location and v.location.get_path():
@@ -894,6 +959,9 @@ class SietchWindow(Adw.ApplicationWindow):
             ("Tabs & Windows", [("Ctrl+T", "New tab"), ("Ctrl+W", "Close tab"), ("Ctrl+Shift+T", "Reopen closed tab"),
                                 ("Ctrl+N", "New window"), ("Ctrl+Tab / Ctrl+PgDn", "Next tab"),
                                 ("Middle-click folder", "Open in new tab"), ("Ctrl+Enter", "Open selection in new tab")]),
+            ("Split View", [("F3", "Split into two file panes / close the second"),
+                            ("F6", "Switch to the other pane"), ("Ctrl+Shift+F5", "Copy selection to the other pane"),
+                            ("Ctrl+Shift+F6", "Move selection to the other pane")]),
             ("Navigation", [("Alt+Left / Backspace", "Back"), ("Alt+Right", "Forward"), ("Alt+Up", "Parent folder"),
                             ("Ctrl+L", "Edit address"), ("Ctrl+F", "Search"), ("F5 / Ctrl+R", "Refresh")]),
             ("Files", [("Ctrl+Shift+N", "New folder"), ("Ctrl+Alt+N", "New file"), ("F2", "Rename"),
@@ -923,8 +991,100 @@ class SietchWindow(Adw.ApplicationWindow):
 
     # ================================================================ tabs
     def current(self):
+        if self.second is not None and self._second_active:
+            return self.second
+        return self.main_view()
+
+    def main_view(self):
         page = self.tab_view.get_selected_page()
         return page.get_child() if page is not None else None
+
+    def other_view(self, view):
+        """The view in the other pane, or None when the window is not split."""
+        if self.second is None:
+            return None
+        return self.main_view() if view is self.second else self.second
+
+    # ================================================================ split view
+    def set_split(self, split, location=None, focus=True):
+        if split == (self.second is not None):
+            return
+        if split:
+            if location is None:
+                cur = self.main_view()
+                location = cur.location if cur is not None else None
+            if location is None:
+                location = Gio.File.new_for_path(GLib.get_home_dir())
+            self.second = FolderView(location)
+            self.second.set_vexpand(True)
+            self._connect_view(self.second)
+            self.second_pane.append(self.second)
+            self.second_pane.set_visible(True)
+            self.add_css_class("sietch-split")
+            GLib.idle_add(self._center_split)
+            if focus:
+                self._set_active_pane(True)
+                GLib.idle_add(lambda: self.second is not None and self.second.focus_view() and False)
+            else:
+                self._set_active_pane(False)
+        else:
+            view, self.second = self.second, None
+            self._second_active = False
+            for h in self._view_handlers.pop(view, []):
+                view.disconnect(h)
+            self.second_pane.remove(view)
+            view._on_destroy()
+            self.second_pane.set_visible(False)
+            self.remove_css_class("sietch-split")
+            self.main_pane.remove_css_class("active")
+            self._on_selected_page_changed()
+        act = self.lookup_action("split-view")
+        if act is not None:
+            act.set_state(GLib.Variant("b", split))
+        util.app().save_session_soon()
+
+    def _center_split(self):
+        width = self.split_paned.get_width()
+        if width <= 0:
+            return self.second is not None  # not allocated yet
+        self.split_paned.set_position(width // 2)
+        return False
+
+    def _set_active_pane(self, second):
+        second = bool(second) and self.second is not None
+        changed = second != self._second_active
+        self._second_active = second
+        self.main_pane.set_css_classes(["sietch-pane"] + (["active"] if self.second is not None and not second else []))
+        self.second_pane.set_css_classes(["sietch-pane"] + (["active"] if second else []))
+        if changed:
+            self._refresh_for_current()
+
+    def _focus_other_pane(self):
+        if self.second is None:
+            return
+        self._set_active_pane(not self._second_active)
+        self.focus_current_view()
+
+    def _swap_panes(self):
+        main = self.main_view()
+        if self.second is None or main is None or main.location is None or self.second.location is None:
+            return
+        a, b = main.location, self.second.location
+        main.navigate(b)
+        self.second.navigate(a)
+
+    def _copy_to_other(self, move):
+        v = self.current()
+        other = self.other_view(v) if v else None
+        files = self._sel_files()
+        if other is None or other.location is None or not files:
+            return
+        self._transfer(files, other.location, move)
+
+    def split_location(self):
+        if self.second is not None and self.second.location is not None:
+            return self.second.location.get_uri()
+        return None
 
     def focus_current_view(self):
         v = self.current()
@@ -947,6 +1107,11 @@ class SietchWindow(Adw.ApplicationWindow):
 
     def _on_page_attached(self, tabview, page, position):
         view = page.get_child()
+        self._connect_view(view)
+        self._update_tab(view)
+        util.app().save_session_soon()
+
+    def _connect_view(self, view):
         self._view_handlers[view] = [
             view.connect("location-changed", self._on_view_location_changed),
             view.connect("selection-changed", lambda v: v is self.current() and (self._update_actions(),
@@ -954,8 +1119,6 @@ class SietchWindow(Adw.ApplicationWindow):
             view.connect("open-location", lambda v, f, where: self._open(f, where)),
             view.connect("images-changed", lambda v: v is self.current() and self._update_slideshow()),
         ]
-        self._update_tab(view)
-        util.app().save_session_soon()
 
     def _on_page_detached(self, tabview, page, position):
         view = page.get_child()
@@ -981,6 +1144,9 @@ class SietchWindow(Adw.ApplicationWindow):
         return win.tab_view
 
     def _close_current_tab(self):
+        if self.second is not None and self._second_active:
+            self.set_split(False)
+            return
         page = self.tab_view.get_selected_page()
         if page is not None:
             self.tab_view.close_page(page)
@@ -1026,6 +1192,8 @@ class SietchWindow(Adw.ApplicationWindow):
         return False
 
     def _update_tab(self, view):
+        if view is self.second or view.get_parent() is None:
+            return
         page = self.tab_view.get_page(view)
         if page is None or view.location is None:
             return
@@ -1048,8 +1216,14 @@ class SietchWindow(Adw.ApplicationWindow):
         return "folder-symbolic"
 
     def _on_selected_page_changed(self):
-        v = self.current()
         self._menu_target = None
+        if self.second is not None and self._second_active and self.main_view() is not None:
+            self._set_active_pane(False)  # switching tabs works on the main pane
+            return
+        self._refresh_for_current()
+
+    def _refresh_for_current(self):
+        v = self.current()
         if v is None:
             return
         self.address.set_location(v.location)
@@ -1057,7 +1231,9 @@ class SietchWindow(Adw.ApplicationWindow):
         self._update_title(v)
         self._update_actions()
         self._update_slideshow()
-        GLib.idle_add(lambda: v.focus_view() and False)
+        focus = self.get_focus()
+        if focus is None or not focus.is_ancestor(v):
+            GLib.idle_add(lambda: v.focus_view() and False)
 
     def _on_view_location_changed(self, view):
         self._update_tab(view)
